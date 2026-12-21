@@ -20,7 +20,7 @@ echo [3/3] Building PC Remote.exe / olusturuluyor...
 del /f /q "PC Remote.exe" >nul 2>&1
 if exist "PC Remote.exe" (
   echo.
-  echo Old "PC Remote.exe" could not be replaced (still running?). Quit it from the tray and run this again.
+  echo Old "PC Remote.exe" could not be replaced, it may still be running. Quit it from the tray and run this again.
   pause
   exit /b 1
 )
