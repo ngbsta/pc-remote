@@ -2406,6 +2406,7 @@ textarea{width:100%;min-height:76px;resize:none;border:0;border-radius:14px;back
       <button class="tile" data-sc=",mute" data-keep><b><span data-t>Sessiz</span></b><small>🔇</small></button>
       <button class="tile" data-sc=",vdown" data-keep><b><span data-t>Ses −</span></b><small>🔉</small></button>
       <button class="tile" data-sc=",vup" data-keep><b><span data-t>Ses +</span></b><small>🔊</small></button>
+      <button class="tile" data-sc="win+ctrl,v"><b><span data-t>Ses çıkışı</span></b><small>Win+Ctrl+V</small></button>
     </div>
     <div class="sec"><span data-t>Tuşlar</span></div>
     <div class="mini">
@@ -2472,7 +2473,7 @@ const EN = {
   'Büyüt': 'Maximize', 'Tarayıcı': 'Browser', 'Geri': 'Back', 'İleri': 'Forward', 'Yenile': 'Reload', 'Yeni sekme': 'New tab',
   'Sekmeyi kapat': 'Close tab', 'Adres çubuğu': 'Address bar', 'Yakınlaştır': 'Zoom in', 'Uzaklaştır': 'Zoom out',
   'Tam ekran': 'Fullscreen', 'Medya': 'Media', 'Önceki': 'Previous', 'Oynat / Duraklat': 'Play / Pause', 'Sonraki': 'Next',
-  'Sessiz': 'Mute', 'Ses −': 'Volume −', 'Ses +': 'Volume +', 'Tuşlar': 'Keys', 'Boşluk': 'Space', 'Ayarlar': 'Settings',
+  'Sessiz': 'Mute', 'Ses çıkışı': 'Sound output', 'Ses −': 'Volume −', 'Ses +': 'Volume +', 'Tuşlar': 'Keys', 'Boşluk': 'Space', 'Ayarlar': 'Settings',
   'Canlı ekran': 'Live screen', 'Görüntü': 'Quality', 'Akıcı': 'Smooth', 'Dengeli': 'Balanced', 'Net': 'Sharp',
   'Monitör': 'Monitor', 'Ekrana dokununca': 'Touching the screen', 'Dokunmatik': 'Touch', 'İmleç': 'Pointer', 'Dokunma': 'Touch input',
   'İmleç hızı': 'Pointer speed', 'Kaydırma hızı': 'Scroll speed', 'Doğal kaydırma (telefondaki gibi)': 'Natural scrolling (like a phone)',
