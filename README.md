@@ -36,6 +36,8 @@ Touchpad and keyboard work with plain Python. Live screen needs `dxcam` and `ope
 
 `python pc_remote.py --console` runs without the window, `--debug` logs every touch and click.
 
+Settings and the connection key are stored in `%APPDATA%\PC Remote` (not next to the exe).
+
 If Windows keeps showing an old icon after rebuilding, run **`fix_icon.bat`** next to the exe.
 
 ---

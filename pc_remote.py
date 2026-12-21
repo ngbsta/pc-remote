@@ -32,8 +32,37 @@ DEBUG = "--debug" in _ARGS            # python pc_remote.py --debug : PC'ye gide
 PORT = next((int(a) for a in _ARGS if a.isdigit()), 8765)
 FROZEN = getattr(sys, "frozen", False)     # .exe olarak mi calisiyor
 HERE = os.path.dirname(os.path.abspath(sys.executable if FROZEN else __file__))
-KEY_FILE = os.path.join(HERE, "pc_remote_key.txt")
-NOINSTALL_FILE = os.path.join(HERE, "pc_remote_no_screen.txt")
+
+
+def _data_dir():
+    """Ayarlar/anahtar .exe'nin yaninda degil, kullanicinin uygulama verisi klasorunde durur."""
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+        d = os.path.join(base, "PC Remote")
+    else:
+        d = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config"), "pc-remote")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        return HERE
+    # eski surumler dosyalari .exe'nin yanina yaziyordu: tasi (anahtar ayni kalir, telefondaki link bozulmaz)
+    for name in ("pc_remote_key.txt", "pc_remote_settings.json", "pc_remote_no_screen.txt"):
+        old, new = os.path.join(HERE, name), os.path.join(d, name)
+        try:
+            if os.path.isfile(old) and os.path.abspath(old) != os.path.abspath(new):
+                if os.path.exists(new):
+                    os.remove(old)
+                else:
+                    import shutil
+                    shutil.move(old, new)
+        except OSError:
+            pass
+    return d
+
+
+DATA_DIR = _data_dir()
+KEY_FILE = os.path.join(DATA_DIR, "pc_remote_key.txt")
+NOINSTALL_FILE = os.path.join(DATA_DIR, "pc_remote_no_screen.txt")
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 APP_VERSION = "1.6"
 IS_WIN = os.name == "nt"
@@ -42,7 +71,7 @@ MAX_INFLIGHT = 2          # telefona ayni anda giden en fazla kare (gecikme biri
 # --------------------------------------------------------------------------
 #  Dil (PC tarafi): Turkce / English
 # --------------------------------------------------------------------------
-SETTINGS_FILE = os.path.join(HERE, "pc_remote_settings.json")
+SETTINGS_FILE = os.path.join(DATA_DIR, "pc_remote_settings.json")
 
 
 def _load_settings():
