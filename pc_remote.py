@@ -120,7 +120,10 @@ EN_PC = {
     "Windows açılınca başlatma açık.": "Start with Windows: on.", "Windows açılınca başlatma kapalı.": "Start with Windows: off.",
     "Başlangıç ayarı yapılamadı: %s": "Couldn't change startup setting: %s",
     "Paket kurulumu tamamlandı.": "Packages installed.", "Paket kurulumu başarısız oldu (kod %d).": "Package install failed (code %d).",
-    "+ Telefon bağlandı:": "+ Phone connected:", "- Telefon ayrıldı:": "- Phone disconnected:",
+    "+ Telefon bağlandı:": "+ Phone connected:", "! GDI de açılamadı:": "! GDI capture failed too:",
+    "  [fare] %s tık": "  [mouse] %s click", "  [fare] %s tuş %s": "  [mouse] %s button %s", "sol": "left", "sağ": "right",
+    "orta": "middle", "BASILDI": "DOWN", "bırakıldı": "up", "  [dokunma]": "  [touch]", "indi": "down", "hareket": "move",
+    "kalktı": "up", "iptal": "cancel", "-> HATA %d": "-> ERROR %d", "- Telefon ayrıldı:": "- Phone disconnected:",
     "! Yanlış anahtarla bağlantı denemesi:": "! Connection attempt with wrong key:", "  Ekran akışı:": "  Screen stream:",
     "! DXGI yakalama açılamadı, GDI kullanılıyor:": "! DXGI capture failed, using GDI:",
     "! Yakalama hatası, GDI'ya geçiliyor:": "! Capture error, switching to GDI:", "! Ekran yakalanamıyor:": "! Can't capture screen:",
@@ -136,13 +139,26 @@ def L(text):
 _log_q = queue.Queue()
 
 
+class T_:
+    """Cevrilebilir kayit metni: her gosterildiginde o anki dile cevrilir."""
+    def __init__(self, key, *args):
+        self.key, self.args = key, args
+
+    def __str__(self):
+        return L(self.key) % self.args if self.args else L(self.key)
+
+
+def render(parts):
+    return " ".join(str(p) for p in parts)
+
+
 def log(*parts):
-    _log_q.put(" ".join(str(p) for p in parts))
+    _log_q.put(parts)
 
 
 def _log_worker():
     while True:
-        print(_log_q.get(), flush=True)
+        print(render(_log_q.get()), flush=True)
 
 
 CLIENTS = {}          # telefon IP -> acik baglanti sayisi (arayuzde gosterilir)
@@ -501,7 +517,7 @@ if IS_WIN:
             try:
                 return DxGrab(mon)
             except Exception as e:
-                log(L("! DXGI yakalama açılamadı, GDI kullanılıyor:"), e)
+                log(T_("! DXGI yakalama açılamadı, GDI kullanılıyor:"), e)
         return GdiGrab(mon)
 
     def copy_to_clipboard(text):
@@ -750,9 +766,13 @@ class TouchInjector:
             return
         ok, err = touch_inject(items)
         if DEBUG:
-            names = {P_DOWN: "indi", P_MOVE: "hareket", P_UP: "kalkti", P_CANCEL: "iptal"}
-            log("  [dokunma] " + " ".join("#%d %s %d,%d" % (p, names.get(f, f), x, y) for p, x, y, f in items)
-                + ("" if ok else "  -> HATA %d" % err))
+            names = {P_DOWN: "indi", P_MOVE: "hareket", P_UP: "kalktı", P_CANCEL: "iptal"}
+            parts = [T_("  [dokunma]")]
+            for pid_, x_, y_, f_ in items:
+                parts += ["#%d" % pid_, T_(names.get(f_, str(f_))), "%d,%d" % (x_, y_)]
+            if not ok:
+                parts.append(T_("-> HATA %d", err))
+            log(*parts)
         if ok:
             self.last = time.perf_counter()
             for pid, x, y, fl in items:
@@ -764,7 +784,7 @@ class TouchInjector:
         else:
             if not self.warned:
                 self.warned = True
-                log(L("! Dokunma gönderilemedi (hata %d); açık dokunuşlar iptal ediliyor.") % err)
+                log(T_("! Dokunma gönderilemedi (hata %d); açık dokunuşlar iptal ediliyor.", err))
             # Windows'ta basili kalmis olabilecek her dokunusu son bilinen yerinde iptal et
             clean = [(pid, ct[5], ct[6], P_CANCEL) for pid, ct in sorted(self.c.items()) if ct[5] is not None]
             if clean:
@@ -834,12 +854,12 @@ class Hub:
                 f = None
                 fails += 1
                 if fails == 5 and IS_WIN and self.backend != "GDI":
-                    log(L("! Yakalama hatası, GDI'ya geçiliyor:"), e)
+                    log(T_("! Yakalama hatası, GDI'ya geçiliyor:"), e)
                     try:
                         self.grabber = GdiGrab(self.mon)
                         self.backend = "GDI"
                     except Exception as e2:
-                        log("! GDI de açılamadı:", e2)
+                        log(T_("! GDI de açılamadı:"), e2)
                 time.sleep(0.1)
             if f is not None:
                 with self.cv:
@@ -971,13 +991,13 @@ def stream_loop(conn, gen):
                 try:
                     hub = get_hub(mon)
                 except Exception as e:
-                    log(L("! Ekran yakalanamıyor:"), e)
+                    log(T_("! Ekran yakalanamıyor:"), e)
                     conn.send(conn.info("hata"))
                     return
                 hub.acquire()
                 key, last_seq, conn.force = mon_key(mon), -1, True
                 conn.send(conn.info(hub.backend))
-                log(L("  Ekran akışı:"), "%dx%d" % (mon["w"], mon["h"]), "-", hub.backend)
+                log(T_("  Ekran akışı:"), "%dx%d" % (mon["w"], mon["h"]), "-", hub.backend)
             c = conn.cursor_msg()
             if c:
                 conn.send(c)
@@ -1054,14 +1074,14 @@ def handle(msg, conn):
         elif c == "c":
             if msg[2:3] in BTN:
                 if DEBUG:
-                    log("  [fare] %s tık" % {"l": "sol", "r": "sağ", "m": "orta"}[msg[2:3]])
+                    log(T_("  [fare] %s tık", T_({"l": "sol", "r": "sağ", "m": "orta"}[msg[2:3]])))
                 INJ.click(msg[2:3])
         elif c == "b":
             _, b, d = msg.split(",")
             if b in BTN:
                 down = d == "1"
                 if DEBUG:
-                    log("  [fare] %s tuş %s" % ({"l": "sol", "r": "sağ", "m": "orta"}[b], "BASILDI" if down else "bırakıldı"))
+                    log(T_("  [fare] %s tuş %s", T_({"l": "sol", "r": "sağ", "m": "orta"}[b]), T_("BASILDI" if down else "bırakıldı")))
                 INJ.button(b, down)
                 (conn.held.add if down else conn.held.discard)(b)
         elif c == "t":
@@ -1152,7 +1172,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if u.path == "/ws":
             if ok and self.headers.get("Upgrade", "").lower() == "websocket":
                 return self._websocket()
-            log(L("! Yanlış anahtarla bağlantı denemesi:"), self.client_address[0])
+            log(T_("! Yanlış anahtarla bağlantı denemesi:"), self.client_address[0])
             return self._reply(403, "forbidden", "text/plain")
         if u.path in ("/_show", "/_hello", "/_quit"):   # ayni PC'de ikinci kez acilinca
             if not (ok and self.client_address[0] == "127.0.0.1"):
@@ -1199,7 +1219,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         peer = self.client_address[0]
         CLIENTS[peer] = CLIENTS.get(peer, 0) + 1
-        log(L("+ Telefon bağlandı:"), peer)
+        log(T_("+ Telefon bağlandı:"), peer)
         conn = Conn(self)
         conn.send(conn.info())
         buf, rf = b"", self.rfile
@@ -1247,7 +1267,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             CLIENTS[peer] = CLIENTS.get(peer, 1) - 1
             if CLIENTS[peer] <= 0:
                 CLIENTS.pop(peer, None)
-            log(L("- Telefon ayrıldı:"), peer)
+            log(T_("- Telefon ayrıldı:"), peer)
 
 
 class Server(http.server.ThreadingHTTPServer):
@@ -1663,23 +1683,25 @@ def run_gui():
             ui["cbtn"].set_text(L("Kopyalandı"))
             root.after(1400, lambda: ui["cbtn"].winfo_exists() and ui["cbtn"].set_text(L("Kopyala")))
 
-    def add_log(line):
-        line = time.strftime("%H:%M  ") + line.strip()
-        history.append(line)
+    def add_log(*parts):
+        if len(parts) == 1 and isinstance(parts[0], tuple):
+            parts = parts[0]
+        item = (time.strftime("%H:%M  "), parts)
+        history.append(item)
         del history[:-200]
         box = ui.get("log")
         if box is not None and box.winfo_exists():
             box.config(state="normal")
-            box.insert("end", line + "\n")
+            box.insert("end", item[0] + render(parts).strip() + "\n")
             box.see("end")
             box.config(state="disabled")
 
     def set_auto():
         try:
             autostart_set(auto.get())
-            add_log(L("Windows açılınca başlatma açık.") if auto.get() else L("Windows açılınca başlatma kapalı."))
+            add_log(T_("Windows açılınca başlatma açık.") if auto.get() else T_("Windows açılınca başlatma kapalı."))
         except OSError as e:
-            add_log(L("Başlangıç ayarı yapılamadı: %s") % e)
+            add_log(T_("Başlangıç ayarı yapılamadı: %s", e))
 
     def set_dbg():
         global DEBUG
@@ -1697,7 +1719,7 @@ def run_gui():
             importlib.invalidate_caches()
             load_screen_libs()
             installing[0] = False
-            log(L("Paket kurulumu tamamlandı.") if rc == 0 else L("Paket kurulumu başarısız oldu (kod %d).") % rc)
+            log(T_("Paket kurulumu tamamlandı.") if rc == 0 else T_("Paket kurulumu başarısız oldu (kod %d).", rc))
         threading.Thread(target=job, daemon=True).start()
 
     def set_lang(lang):
@@ -1799,7 +1821,7 @@ def run_gui():
         box = tk.Text(wrap, height=6, bg=BG, fg="#b7b9b0", font=(MONO, 8), bd=0, highlightthickness=0,
                       wrap="word", padx=0, pady=px(2))
         box.pack(fill="both", expand=True)
-        box.insert("end", "".join(h + "\n" for h in history))
+        box.insert("end", "".join(t + render(p).strip() + "\n" for t, p in history))
         box.see("end")
         box.config(state="disabled")
         ui["log"] = box
@@ -1910,7 +1932,7 @@ def run_gui():
         root.after(250, tick)
 
     build()
-    add_log(L("Hazır. Telefonla QR'ı okut."))
+    add_log(T_("Hazır. Telefonla QR'ı okut."))
     breathe()
     tick()
     root.update_idletasks()
