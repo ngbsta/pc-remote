@@ -1,0 +1,10 @@
+# per-install secrets and settings (never commit)
+pc_remote_key.txt
+pc_remote_settings.json
+pc_remote_no_screen.txt
+# build output
+build/
+dist/
+*.spec
+PC Remote.exe
+__pycache__/
