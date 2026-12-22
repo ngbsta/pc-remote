@@ -15,7 +15,7 @@ timeout /t 1 /nobreak >nul
 
 echo [2/3] Updating desktop...
 if exist "%DESK%\PC Remote.exe" (
-  rem Masaustundeki eski kopyayi yeni surumle degistir
+  rem Replace the old copy on the desktop with the new version
   copy /y "PC Remote.exe" "%DESK%\PC Remote.exe" >nul
   echo     Replaced the old PC Remote.exe on the desktop.
 ) else (

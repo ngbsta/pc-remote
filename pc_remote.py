@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-PC Remote - iPhone'u ayni Wi-Fi uzerinden Windows PC'ye touchpad + klavye + canli ekran yapar.
+PC Remote - turns your iPhone into a touchpad, keyboard, player remote and live screen for a Windows PC on the same Wi-Fi.
 
-Calistir:   python pc_remote.py          (baska port icin: python pc_remote.py 9000)
-Touchpad/klavye icin ek paket gerekmez. Canli ekran icin ilk acilista
-dxcam + opencv-python kurmayi teklif eder (Enter = kur).
+Run:   python pc_remote.py          (for another port: python pc_remote.py 9000)
+The touchpad and keyboard need no extra packages. The Screen tab needs dxcam + opencv-python and the
+Player tab needs the winrt-* packages; the window offers to install them.
 """
 import asyncio
 import base64
@@ -29,14 +29,14 @@ import zlib
 from urllib.parse import parse_qs, urlparse
 
 _ARGS = sys.argv[1:]
-DEBUG = "--debug" in _ARGS            # python pc_remote.py --debug : PC'ye giden her girdiyi yazdirir
+DEBUG = "--debug" in _ARGS            # python pc_remote.py --debug: print every input sent to the PC
 PORT = next((int(a) for a in _ARGS if a.isdigit()), 8765)
-FROZEN = getattr(sys, "frozen", False)     # .exe olarak mi calisiyor
+FROZEN = getattr(sys, "frozen", False)     # running as an .exe?
 HERE = os.path.dirname(os.path.abspath(sys.executable if FROZEN else __file__))
 
 
 def _data_dir():
-    """Ayarlar/anahtar .exe'nin yaninda degil, kullanicinin uygulama verisi klasorunde durur."""
+    """Settings and the key live in the user's app data folder, not next to the .exe."""
     if os.name == "nt":
         base = os.environ.get("APPDATA") or os.path.expanduser("~")
         d = os.path.join(base, "PC Remote")
@@ -46,7 +46,7 @@ def _data_dir():
         os.makedirs(d, exist_ok=True)
     except OSError:
         return HERE
-    # eski surumler dosyalari .exe'nin yanina yaziyordu: tasi (anahtar ayni kalir, telefondaki link bozulmaz)
+    # older versions wrote these files next to the .exe: move them (same key, so the phone link keeps working)
     for name in ("pc_remote_key.txt", "pc_remote_settings.json", "pc_remote_no_screen.txt"):
         old, new = os.path.join(HERE, name), os.path.join(d, name)
         try:
@@ -67,10 +67,10 @@ NOINSTALL_FILE = os.path.join(DATA_DIR, "pc_remote_no_screen.txt")
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 APP_VERSION = "2.0"
 IS_WIN = os.name == "nt"
-MAX_INFLIGHT = 2          # telefona ayni anda giden en fazla kare (gecikme birikmesin)
+MAX_INFLIGHT = 2          # max frames in flight to the phone (so latency doesn't pile up)
 
 # --------------------------------------------------------------------------
-#  Dil (PC tarafi): Turkce / English
+# Language (PC side): Turkish / English
 # --------------------------------------------------------------------------
 SETTINGS_FILE = os.path.join(DATA_DIR, "pc_remote_settings.json")
 
@@ -137,12 +137,12 @@ def L(text):
     return EN_PC.get(text, text) if LANG == "en" else text
 
 
-# Konsola yazma ayri is parcaciginda: pencerede metin secerken sunucu donmasin.
+# Console output runs on its own thread, so selecting text in the window doesn't freeze the server.
 _log_q = queue.Queue()
 
 
 class T_:
-    """Cevrilebilir kayit metni: her gosterildiginde o anki dile cevrilir."""
+    """Translatable log text: rendered in the current language every time it is shown."""
     def __init__(self, key, *args):
         self.key, self.args = key, args
 
@@ -163,12 +163,12 @@ def _log_worker():
         print(render(_log_q.get()), flush=True)
 
 
-CLIENTS = {}          # telefon IP -> acik baglanti sayisi (arayuzde gosterilir)
-UI_Q = queue.Queue()  # pencereye komutlar ("show" vb.)
+CLIENTS = {}          # phone IP -> number of open connections (shown in the window)
+UI_Q = queue.Queue()  # commands for the window ("show" etc.)
 
 
 # --------------------------------------------------------------------------
-#  Ekran modu icin opsiyonel paketler
+# Optional packages for screen mode
 # --------------------------------------------------------------------------
 np = cv2 = dxcam = None
 SCREEN_WHY = ""
@@ -183,7 +183,7 @@ def load_screen_libs():
         cv2.setNumThreads(max(2, (os.cpu_count() or 4) // 2))
         SCREEN_WHY = ""
     except Exception:
-        SCREEN_WHY = "opencv-python kurulu değil"
+        SCREEN_WHY = "opencv-python is not installed"
         return
     if IS_WIN:
         try:
@@ -195,7 +195,7 @@ def load_screen_libs():
 
 def ensure_screen_deps():
     load_screen_libs()
-    if not IS_WIN or FROZEN:          # .exe icinde paketler zaten gomulu
+    if not IS_WIN or FROZEN:          # the .exe already bundles these packages
         return
     missing = []
     if cv2 is None:
@@ -204,27 +204,27 @@ def ensure_screen_deps():
         missing.append("dxcam")
     if not missing or os.path.exists(NOINSTALL_FILE):
         return
-    print("\n  Canlı ekran modu için şu paketler gerekiyor: " + ", ".join(missing))
+    print("\n  Screen mode needs these packages: " + ", ".join(missing))
     try:
-        ans = input("  Şimdi kurulsun mu? [Enter = evet / h = hayır]: ").strip().lower()
+        ans = input("  Install them now? [Enter = yes / n = no]: ").strip().lower()
     except EOFError:
-        ans = "h"
-    if ans in ("h", "n", "hayir", "hayır", "no"):
+        ans = "n"
+    if ans in ("n", "no", "h", "hayır"):
         try:
             with open(NOINSTALL_FILE, "w", encoding="utf-8") as f:
-                f.write("Bu dosyayi silersen kurulum sorusu tekrar gelir.\n")
+                f.write("Delete this file to be asked about installing again.\n")
         except OSError:
             pass
         return
     rc = subprocess.call([sys.executable, "-m", "pip", "install", "--upgrade"] + missing)
     if rc != 0:
-        print("  Kurulum başarısız oldu; touchpad/klavye yine çalışır.")
+        print("  Install failed; the touchpad and keyboard still work.")
     importlib.invalidate_caches()
     load_screen_libs()
 
 
 # --------------------------------------------------------------------------
-#  Fare / klavye / ekran (Windows)
+# Mouse / keyboard / screen (Windows)
 # --------------------------------------------------------------------------
 VK = {
     "esc": 0x1B, "tab": 0x09, "enter": 0x0D, "back": 0x08, "del": 0x2E, "space": 0x20, "ins": 0x2D,
@@ -324,9 +324,9 @@ if IS_WIN:
             _send(items)
 
         def replace(self, n, s):
-            """Son n karakteri sil, s yaz. Hepsi tek SendInput'ta: araya baska girdi giremez.
-            Once bir 'x' yazilir: adres cubugu gibi yerlerin secili ekledigi tamamlama metnini
-            o ezer; yoksa ilk Backspace harfi degil o metni silerdi."""
+            """Delete the last n characters and type s, all in one SendInput so no other input can get in between.
+            An 'x' is typed first: it overwrites the selected text that places like the address bar add as a
+            completion; otherwise the first Backspace would delete that text instead of a letter."""
             items = self._chars("x")
             for _ in range(n + 1):
                 items += [_k(0x08, False), _k(0x08, True)]
@@ -384,7 +384,7 @@ if IS_WIN:
         except Exception:
             pass
 
-    # --- monitorler
+    # --- monitors
     MONITORENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HMONITOR, wt.HDC, ctypes.POINTER(wt.RECT), wt.LPARAM)
 
     class MONITORINFOEXW(ctypes.Structure):
@@ -413,7 +413,7 @@ if IS_WIN:
         res.sort(key=lambda m: (not m["primary"], m["l"], m["t"]))
         return res or [{"l": 0, "t": 0, "w": 1920, "h": 1080, "primary": True, "name": ""}]
 
-    # --- GDI yakalama (yedek yol)
+    # --- GDI capture (fallback)
     class BITMAPINFOHEADER(ctypes.Structure):
         _fields_ = (("biSize", wt.DWORD), ("biWidth", wt.LONG), ("biHeight", wt.LONG),
                     ("biPlanes", wt.WORD), ("biBitCount", wt.WORD), ("biCompression", wt.DWORD),
@@ -447,13 +447,13 @@ if IS_WIN:
             bmi = BITMAPINFO()
             bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
             bmi.bmiHeader.biWidth = self.w
-            bmi.bmiHeader.biHeight = -self.h       # ust-alt sirali
+            bmi.bmiHeader.biHeight = -self.h       # top-down rows
             bmi.bmiHeader.biPlanes = 1
             bmi.bmiHeader.biBitCount = 32
             bits = ctypes.c_void_p()
             self.bmp = gdi32.CreateDIBSection(self.mdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
             if not self.bmp or not bits.value:
-                raise OSError("CreateDIBSection başarısız")
+                raise OSError("CreateDIBSection failed")
             gdi32.SelectObject(self.mdc, self.bmp)
             buf = (ctypes.c_ubyte * (self.w * self.h * 4)).from_address(bits.value)
             self.arr = np.frombuffer(buf, dtype=np.uint8).reshape(self.h, self.w, 4)
@@ -461,10 +461,10 @@ if IS_WIN:
         def grab(self):
             if not gdi32.BitBlt(self.mdc, 0, 0, self.w, self.h, self.sdc, self.l, self.t,
                                 0x00CC0020 | 0x40000000):   # SRCCOPY | CAPTUREBLT
-                raise OSError("BitBlt başarısız")
+                raise OSError("BitBlt failed")
             return cv2.cvtColor(self.arr, cv2.COLOR_BGRA2BGR)
 
-    # --- DXGI yakalama (hizli yol, dxcam)
+    # --- DXGI capture (fast path, dxcam)
     def _dx_outputs():
         try:
             txt = dxcam.output_info()
@@ -502,10 +502,10 @@ if IS_WIN:
             else:
                 t = _dx_target(mon)
                 if t is None:
-                    raise RuntimeError("bu ekran DXGI çıkışlarıyla eşleşmedi")
+                    raise RuntimeError("this screen does not match any DXGI output")
                 self.cam = dxcam.create(device_idx=t[0], output_idx=t[1], output_color="BGR")
             if self.cam is None:
-                raise RuntimeError("dxcam.create boş döndü")
+                raise RuntimeError("dxcam.create returned nothing")
             f, t0 = None, time.time()
             while f is None and time.time() - t0 < 1.5:
                 f = self.cam.grab()
@@ -517,7 +517,7 @@ if IS_WIN:
                 except TypeError:
                     pass
             if f is not None and (f.shape[1], f.shape[0]) not in ((mon["w"], mon["h"]), (mon["h"], mon["w"])):
-                raise RuntimeError("DXGI çözünürlüğü ekranla uyuşmadı")
+                raise RuntimeError("DXGI resolution does not match the screen")
             self.first = f
 
         def grab(self):
@@ -548,12 +548,12 @@ if IS_WIN:
             h = k32.GetStdHandle(-11)
             mode = wt.DWORD()
             if k32.GetConsoleMode(h, ctypes.byref(mode)):
-                k32.SetConsoleMode(h, mode.value | 0x0004)   # renkli cikti (QR)
+                k32.SetConsoleMode(h, mode.value | 0x0004)   # colored output (QR)
             k32.SetConsoleTitleW("PC Remote")
         except Exception:
             pass
 
-    # --- gercek dokunmatik girdi (Windows 8+ InjectTouchInput)
+    # --- real touch input (Windows 8+ InjectTouchInput)
     class POINTER_INFO(ctypes.Structure):
         _fields_ = (("pointerType", wt.DWORD), ("pointerId", ctypes.c_uint32), ("frameId", ctypes.c_uint32),
                     ("pointerFlags", ctypes.c_uint32), ("sourceDevice", wt.HANDLE), ("hwndTarget", wt.HWND),
@@ -578,7 +578,7 @@ if IS_WIN:
             return False
 
     def touch_inject(items):
-        """items: [(pointerId, x, y, flags)] -> (ok, hata_kodu)"""
+        """items: [(pointerId, x, y, flags)] -> (ok, error_code)"""
         arr = (POINTER_TOUCH_INFO * len(items))()
         for i, (pid, x, y, fl) in enumerate(items):
             t = arr[i]
@@ -587,7 +587,7 @@ if IS_WIN:
             t.pointerInfo.pointerFlags = fl
             t.pointerInfo.ptPixelLocation.x = x
             t.pointerInfo.ptPixelLocation.y = y
-            t.touchMask = 0x7                                           # alan | yon | basinc
+            t.touchMask = 0x7                                           # contact area | orientation | pressure
             t.rcContact.left, t.rcContact.top, t.rcContact.right, t.rcContact.bottom = x - 2, y - 2, x + 2, y + 2
             t.orientation = 90
             t.pressure = 32000
@@ -596,12 +596,12 @@ if IS_WIN:
             if user32.InjectTouchInput(len(items), arr):
                 return True, 0
             err = ctypes.get_last_error()
-            if err != 21:                                               # ERROR_NOT_READY -> tekrar dene
+            if err != 21:                                               # ERROR_NOT_READY -> retry
                 break
             time.sleep(0.001)
         return False, err
 
-    # --- imlec gorunur mu, hangi sekil
+    # --- is the cursor visible, and which shape
     class CURSORINFO(ctypes.Structure):
         _fields_ = (("cbSize", wt.DWORD), ("flags", wt.DWORD), ("hCursor", wt.HANDLE), ("ptScreenPos", wt.POINT))
 
@@ -622,11 +622,11 @@ if IS_WIN:
         if not user32.GetCursorInfo(ctypes.byref(ci)):
             x, y = INJ.get_pos()
             return x, y, 1
-        shape = CURSOR_SHAPES.get(ci.hCursor or 0, 1) if ci.flags & 1 else 0   # 0 = gizli (dokunurken Windows gizler)
+        shape = CURSOR_SHAPES.get(ci.hCursor or 0, 1) if ci.flags & 1 else 0   # 0 = hidden (Windows hides it while touching)
         return ci.ptScreenPos.x, ci.ptScreenPos.y, shape
 
 else:
-    # ---- Windows disi: test icin sahte giris + sahte ekran ----
+    # ---- Not Windows: fake input + fake screen for testing ----
     class Injector:
         def __init__(self):
             self.pos = [1280, 720]
@@ -705,7 +705,7 @@ INJ = Injector()
 
 
 # --------------------------------------------------------------------------
-#  Dokunmatik ekran: telefondaki parmaklar PC'ye gercek dokunus olarak gider
+# Touchscreen: fingers on the phone reach the PC as real touches
 # --------------------------------------------------------------------------
 P_DOWN = 0x2 | 0x4 | 0x10000       # INRANGE | INCONTACT | DOWN
 P_MOVE = 0x2 | 0x4 | 0x20000       # INRANGE | INCONTACT | UPDATE
@@ -719,8 +719,8 @@ class TouchInjector:
     def __init__(self):
         self.ok = touch_init(self.MAX)
         self.lock = threading.Lock()
-        self.c = {}        # pointerId -> [x, y, son_istemci_zamani, anahtar, update_gitti_mi]
-        self.keys = {}     # (baglanti, telefondaki_slot) -> pointerId
+        self.c = {}        # pointerId -> [x, y, last_client_time, key, update_sent]
+        self.keys = {}     # (connection, phone_slot) -> pointerId
         self.last = 0.0
         self.warned = False
         if self.ok:
@@ -741,7 +741,7 @@ class TouchInjector:
                         continue
                     pid = free[0]
                     self.keys[key] = pid
-                    self.c[pid] = [x, y, now, key, False, None, None]   # ..., son gonderilen x, y
+                    self.c[pid] = [x, y, now, key, False, None, None]   # ..., last injected x, y
                     downs.append(pid)
                 elif pid is None or pid not in self.c:
                     continue
@@ -752,7 +752,7 @@ class TouchInjector:
                 elif kind in ("u", "c"):
                     ends[pid] = P_UP if kind == "u" else P_CANCEL
             if any(not self.c[p][4] for p in ends if p in self.c):
-                # Windows: parmak kalkmadan once ayni noktada en az bir UPDATE karesi gitmis olmali
+                # Windows: at least one UPDATE frame must be sent at the same spot before the finger lifts
                 self._frame({p: P_DOWN for p in downs})
                 downs = []
             touched = {p: P_DOWN for p in downs}
@@ -761,14 +761,14 @@ class TouchInjector:
                 self._frame(touched)
 
     def release(self, owner):
-        """Baglanti kopunca o telefonun parmaklarini iptal et (takili dokunus kalmasin)."""
+        """When the connection drops, cancel that phone's fingers (so no touch stays stuck)."""
         evs = [("c", slot, 0, 0) for (o, slot) in list(self.keys) if o == owner]
         if evs:
             self.apply(owner, evs)
 
     def _frame(self, touched):
-        # Her karede masaustundeki TUM aktif dokunuslar bulunmali; degismeyenler UPDATE olarak gider.
-        # Parmak kalkarken (UP) Windows'a en son gonderilen konum kullanilmali.
+        # Every frame must include ALL active touches on the desktop; unchanged ones go as UPDATE.
+        # When a finger lifts (UP), use the last position that was sent to Windows.
         items = []
         for pid, ct in sorted(self.c.items()):
             fl = touched.get(pid, P_MOVE)
@@ -799,7 +799,7 @@ class TouchInjector:
             if not self.warned:
                 self.warned = True
                 log(T_("! Dokunma gönderilemedi (hata %d); açık dokunuşlar iptal ediliyor.", err))
-            # Windows'ta basili kalmis olabilecek her dokunusu son bilinen yerinde iptal et
+            # cancel every touch Windows may still hold, at its last known position
             clean = [(pid, ct[5], ct[6], P_CANCEL) for pid, ct in sorted(self.c.items()) if ct[5] is not None]
             if clean:
                 touch_inject(clean)
@@ -810,8 +810,8 @@ class TouchInjector:
                 self.keys.pop(ct[3], None)
 
     def _keepalive(self):
-        # Parmak hareketsizken de kare gonder (basili tutma iptal olmasin); telefondan haber
-        # kesilen dokunuslari 1.5 sn sonra iptal et (telefon kilitlenirse PC'de takili kalmasin).
+        # Keep sending frames while a finger is still (so press-and-hold isn't cancelled); cancel touches
+        # the phone stopped reporting after 1.5 s (so nothing stays stuck on the PC if the phone locks).
         while True:
             time.sleep(0.04)
             with self.lock:
@@ -831,7 +831,7 @@ def mon_key(m):
 
 
 # --------------------------------------------------------------------------
-#  Ekran yakalama merkezi: her monitor icin tek yakalayici, izleyiciler paylasir
+# Screen capture hub: one grabber per monitor, shared by all viewers
 # --------------------------------------------------------------------------
 class Hub:
     def __init__(self, mon):
@@ -898,7 +898,7 @@ def get_hub(mon):
 
 
 def encode(frame, region, maxw, quality):
-    """Gorunur bolgeyi kirp, telefona uygun boyuta indir, JPEG yap."""
+    """Crop the visible region, scale it to fit the phone, encode as JPEG."""
     H, W = frame.shape[:2]
     x0 = min(max(int(region[0] * W), 0), W - 16)
     y0 = min(max(int(region[1] * H), 0), H - 16)
@@ -910,7 +910,7 @@ def encode(frame, region, maxw, quality):
     if s < 1.0:
         tw, th = max(16, int(sw * s)), max(16, int(sh * s))
         k = min(sw // tw, sh // th)
-        if k >= 2:   # once tam sayi oranla hizli kucult (INTER_AREA hizli yol), sonra ince ayar
+        if k >= 2:   # fast integer-ratio downscale first (INTER_AREA fast path), then fine adjustment
             sw2, sh2 = (sw // k) * k, (sh // k) * k
             sub = cv2.resize(sub[:sh2, :sw2], (sw2 // k, sh2 // k), interpolation=cv2.INTER_AREA)
             x1, y1 = x0 + sw2, y0 + sh2
@@ -924,14 +924,14 @@ def encode(frame, region, maxw, quality):
 
 
 # --------------------------------------------------------------------------
-#  Baglanti durumu
+# Connection state
 # --------------------------------------------------------------------------
-CONNS = set()                                    # bagli telefonlar
-INST = secrets.token_hex(8)                      # bu calismanin kimligi: telefon kalici adresin bu PC oldugunu dogrular
+CONNS = set()                                    # connected phones
+INST = secrets.token_hex(8)                      # id of this run: lets the phone verify that the permanent address is this PC
 
 
 def local_host():
-    """Kalici adres: IP degisse de ayni kalir (mDNS: PCADI.local)."""
+    """Permanent address: stays the same when the IP changes (mDNS: PCNAME.local)."""
     n = socket.gethostname().split(".")[0].lower()
     return n + ".local" if re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", n) else ""
 
@@ -1062,10 +1062,10 @@ def _clamp(v, a, b):
 
 
 def handle(msg, conn):
-    """Telefondan gelen tek mesaji isler; cevap (bytes) ya da None dondurur."""
+    """Handle one message from the phone; returns the reply (bytes) or None."""
     c = msg[:1]
     try:
-        if c == "f":                                    # kare alindi
+        if c == "f":                                    # frame acknowledged
             with conn.cv:
                 conn.inflight = max(0, conn.inflight - 1)
                 conn.cv.notify_all()
@@ -1074,13 +1074,13 @@ def handle(msg, conn):
             _, x, y = msg.split(",")
             INJ.move(_clamp(int(x), -3000, 3000), _clamp(int(y), -3000, 3000))
             return conn.cursor_msg(True) if conn.streaming else b""
-        if c == "a":                                    # mutlak konum (ekrana dokunma)
+        if c == "a":                                    # absolute position (tapping the screen)
             _, x, y = msg.split(",")
             m = conn.mon
             INJ.set_pos(m["l"] + _clamp(int(x), 0, 9999) * m["w"] // 10000,
                         m["t"] + _clamp(int(y), 0, 9999) * m["h"] // 10000)
             return conn.cursor_msg(True) if conn.streaming else b""
-        if c == "T":                                    # dokunmatik: "T,d:slot:x:y;m:...;u:..."
+        if c == "T":                                    # touchscreen: "T,d:slot:x:y;m:...;u:..."
             if TOUCH is not None and TOUCH.ok:
                 m = conn.mon
                 ev = []
@@ -1150,7 +1150,7 @@ def handle(msg, conn):
 
 
 # --------------------------------------------------------------------------
-#  HTTP + WebSocket sunucusu (sadece standart kutuphane)
+# HTTP + WebSocket server (standard library only)
 # --------------------------------------------------------------------------
 def load_key():
     try:
@@ -1170,7 +1170,7 @@ def load_key():
 
 
 KEY = load_key()
-ICON_ICO = base64.b64decode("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")   # .exe ikonu (exe_yap.bat buradan yazar)
+ICON_ICO = base64.b64decode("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")   # icon for the .exe (build_exe.bat writes it from here)
 ICON_PNG = base64.b64decode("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")
 
 
@@ -1207,7 +1207,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._websocket()
             log(T_("! Yanlış anahtarla bağlantı denemesi:"), self.client_address[0])
             return self._reply(403, "forbidden", "text/plain")
-        if u.path in ("/_show", "/_hello", "/_quit"):   # ayni PC'de ikinci kez acilinca
+        if u.path in ("/_show", "/_hello", "/_quit"):   # started a second time on the same PC
             if not (ok and self.client_address[0] == "127.0.0.1"):
                 return self._reply(403, "forbidden", "text/plain")
             if u.path == "/_show":
@@ -1215,7 +1215,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif u.path == "/_quit":
                 UI_Q.put("quit")
             return self._reply(200, APP_VERSION, "text/plain")
-        if u.path == "/_id":                             # telefon: PCADI.local gercekten bu program mi?
+        if u.path == "/_id":                             # phone: is PCNAME.local really this program?
             return self._reply(200, INST, "text/plain", (("Access-Control-Allow-Origin", "*"),))
         if u.path == "/art":
             a = MEDIA.art.get(parse_qs(u.query).get("v", [""])[0]) if ok else None
@@ -1295,7 +1295,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         continue
                     msg, buf = buf.decode("utf-8", "replace"), b""
                     reply = handle(msg, conn)
-                    # Her mesaja minik cevap: telefonun TCP'si ACK beklerken mesaj biriktirmesin.
+                    # Tiny reply to every message, so the phone's TCP doesn't queue messages while waiting for an ACK.
                     if reply is not None:
                         conn.send(reply)
         except (OSError, ValueError, struct.error):
@@ -1305,7 +1305,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             conn.close()
             if TOUCH is not None:
                 TOUCH.release(id(conn))
-            for b in list(conn.held):                # baglanti koparsa basili tus kalmasin
+            for b in list(conn.held):                # don't leave a button pressed if the connection drops
                 INJ.button(b, False)
             CLIENTS[peer] = CLIENTS.get(peer, 1) - 1
             if CLIENTS[peer] <= 0:
@@ -1340,8 +1340,8 @@ def lan_ips():
 
 
 # --------------------------------------------------------------------------
-#  Su an calan: Windows'un medya oturumlarini (SMTC) telefona aktarir
-#  Opsiyonel paketler: winrt-Windows.Media.Control vb. Yoksa sadece bu kart kapali olur.
+# Now playing: passes Windows media sessions (SMTC) to the phone
+# Optional packages: winrt-Windows.Media.Control etc. Without them only the now playing info is off.
 # --------------------------------------------------------------------------
 MEDIA_PKGS = ["winrt-runtime", "winrt-Windows.Media.Control", "winrt-Windows.Media", "winrt-Windows.Foundation",
               "winrt-Windows.Foundation.Collections", "winrt-Windows.Storage.Streams"]
@@ -1366,19 +1366,19 @@ class Media:
     def __init__(self):
         self.ok, self.why = False, "off"        # why: off | pkg | err
         self.state, self.sent, self.sent_at = None, None, 0.0
-        self.art = {}                           # kimlik -> (tur, veri), son birkac kapak
+        self.art = {}                           # id -> (type, data), last few covers
         self.session, self.start_ms, self.sources = None, 0, []
         self.key, self.polls, self.art_id = None, 0, ""
         self.fast_until = 0.0
         self.loop = self.q = None
         self.err = ""
-        self.pin = None                         # telefonda secilen kaynak (program kimligi)
+        self.pin = None                         # source picked on the phone (app id)
 
     def start(self):
         if self.loop is not None:
             return
         try:
-            import winrt.windows.foundation             # noqa: F401  (donen turler bunlari ister)
+            import winrt.windows.foundation             # noqa: F401  (returned types need these)
             import winrt.windows.foundation.collections  # noqa: F401
             import winrt.windows.media as wmedia
             import winrt.windows.media.control as control
@@ -1395,7 +1395,7 @@ class Media:
             from winrt.runtime import ApartmentType, init_apartment
             init_apartment(ApartmentType.MULTI_THREADED)
         except Exception:
-            pass                                        # gerekirse Windows kendisi hazirlar
+            pass                                        # Windows initializes it when needed
         asyncio.set_event_loop(self.loop)
         self.loop.run_until_complete(self._main())
 
@@ -1423,7 +1423,7 @@ class Media:
                 wait = 0.3 if time.monotonic() < self.fast_until else 1.0
             except Exception as e:
                 txt = "%s: %s" % (type(e).__name__, e)
-                if txt != self.err:                     # ayni hatayi her saniye yazma
+                if txt != self.err:                     # don't log the same error every second
                     self.err = txt
                     log(T_("! Şu an çalan bilgisi okunamadı:"), txt)
                 self.ok, self.why, mgr, wait = False, "err", None, 5.0
@@ -1439,13 +1439,13 @@ class Media:
     def _pick(self, mgr):
         P = self.control.GlobalSystemMediaTransportControlsSessionPlaybackStatus
         cur = mgr.get_current_session()
-        found = {}                                      # program kimligi -> (oturum, bilgi, caliyor)
+        found = {}                                      # app id -> (session, info, playing)
         for s in ([cur] if cur is not None else []) + list(mgr.get_sessions()):
             try:
                 info = s.get_playback_info()
                 st = info.playback_status
                 aid = (s.source_app_user_model_id or "").lower()
-            except Exception:                           # program o sirada kapanmis olabilir
+            except Exception:                           # the app may have just closed
                 continue
             if st in (P.PLAYING, P.PAUSED, P.CHANGING, P.OPENED) and (aid not in found or (st == P.PLAYING and not found[aid][2])):
                 found[aid] = (s, info, st == P.PLAYING)
@@ -1461,7 +1461,7 @@ class Media:
     @staticmethod
     def _app(aid):
         n = next((n for k, n in MEDIA_APPS if k in aid), "")
-        if not n:                                       # taninmayan program: "player.exe" -> "Player"
+        if not n:                                       # unknown app: "player.exe" -> "Player"
             n = re.split(r"[\\\\/]", aid.split("!")[0])[-1].split("_")[0].replace(".exe", "").split(".")[-1][:24].title()
         return n
 
@@ -1494,11 +1494,11 @@ class Media:
             rate = float(info.playback_rate or 1.0)
             if playing and tl.last_updated_time:
                 age = time.time() - tl.last_updated_time.timestamp()
-                if 0 < age < 12 * 3600:                 # programlar konumu seyrek bildirir: arayi hesapla
+                if 0 < age < 12 * 3600:                 # apps report the position rarely: work out the time in between
                     pos += age * rate
         except Exception:
             pass
-        if dur > 48 * 3600:                             # canli yayin: anlamsiz uzunluk
+        if dur > 48 * 3600:                             # live stream: meaningless length
             dur = 0.0
         pos = max(0.0, min(pos, dur) if dur else pos)
         c = info.controls
@@ -1506,7 +1506,7 @@ class Media:
         key = (app_id, title, artist)
         if key != self.key:
             self.key, self.polls, self.art_id = key, 0, ""
-        # kapak resmi basliktan sonra gelebilir: ilk saniyelerde birkac kez, sonra arada bir bak
+        # the cover can arrive after the title: check a few times in the first seconds, then now and then
         if pr and (self.polls < 5 or self.polls % 15 == 0):
             try:
                 await self._art(pr.thumbnail)
@@ -1537,7 +1537,7 @@ class Media:
                 pass
         try:
             data = bytes(memoryview(buf))[:buf.length]
-        except TypeError:                               # eski winrt surumleri
+        except TypeError:                               # older winrt versions
             data = bytearray(buf.length)
             S.DataReader.from_buffer(buf).read_bytes(data)
             data = bytes(data)
@@ -1572,7 +1572,7 @@ class Media:
 
     def message(self):
         st = self.state
-        if st and st["st"]:                             # yeni baglanan telefona guncel konum
+        if st and st["st"]:                             # current position for a newly connected phone
             p = st["pos"] + int((time.monotonic() - self.state_at) * 1000 * st["rate"])
             st = dict(st, pos=min(p, st["dur"]) if st["dur"] else p)
         return ("M," + json.dumps(st, separators=(",", ":"), ensure_ascii=False)).encode()
@@ -1600,7 +1600,7 @@ class Media:
             done = await self._to(s.try_skip_previous_async())
         elif op == "seek":
             ms = _clamp(int(arg), 0, 48 * 3600 * 1000)
-            await self._to(s.try_change_playback_position_async((ms + self.start_ms) * 10000))   # 100 ns birimi
+            await self._to(s.try_change_playback_position_async((ms + self.start_ms) * 10000))   # 100 ns units
         elif op == "shuffle":
             await self._to(s.try_change_shuffle_active_async(arg == "1"))
         elif op == "repeat":
@@ -1609,13 +1609,13 @@ class Media:
         elif op == "rate":
             await self._to(s.try_change_playback_rate_async(_clamp(float(arg), 0.25, 4.0)))
         if not done and op in ("play", "next", "prev"):
-            INJ.key("", op)                             # program kabul etmediyse medya tusunu dene
+            INJ.key("", op)                             # if the app didn't accept it, try the media key
 
 
 MEDIA = Media()
 
 
-# --- ana ses: varsayilan cikisin duzeyi (Core Audio, ek paket istemez)
+# --- master volume: level of the default output (Core Audio, no extra package)
 if IS_WIN:
     class _GUID(ctypes.Structure):
         _fields_ = (("a", wt.DWORD), ("b", wt.WORD), ("c", wt.WORD), ("d", ctypes.c_ubyte * 8))
@@ -1631,7 +1631,7 @@ if IS_WIN:
         _fields_ = (("vt", wt.WORD), ("r1", wt.WORD), ("r2", wt.WORD), ("r3", wt.WORD), ("p", ctypes.c_void_p), ("p2", ctypes.c_void_p))
 
     def _com(ptr, idx, *args):
-        """COM nesnesinin idx numarali yontemini cagirir; args: (tur, deger) ciftleri."""
+        """Call method number idx of a COM object; args: (type, value) pairs."""
         vt = ctypes.cast(ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
         fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *[a[0] for a in args])(vt[idx])
         hr = fn(ptr, *[a[1] for a in args])
@@ -1647,7 +1647,7 @@ if IS_WIN:
         ctypes.windll.ole32.CoInitializeEx(None, 0)
 
     def vol_access(level=None, mute=None):
-        """(yuzde, sessiz, cihaz adi); level/mute verilirse once onu ayarlar."""
+        """(percent, muted, device name); applies level/mute first if given."""
         P = ctypes.c_void_p
         PP = ctypes.POINTER(P)
         ole = ctypes.windll.ole32
@@ -1724,7 +1724,7 @@ class Volume:
             if not cmds and not CONNS:
                 continue
             level = mute = None
-            for c in cmds:                              # surukleme sirasinda birikenlerden sonuncusu yeter
+            for c in cmds:                              # while dragging, only the latest queued value matters
                 if c in ("m0", "m1"):
                     mute = c == "m1"
                 elif c.isdigit():
@@ -1754,10 +1754,10 @@ def media_status():
         return True, L("hazır")
     return False, L({"pkg": "paketler kurulu değil", "err": "Windows bilgi vermedi"}.get(MEDIA.why, "—"))
 # --------------------------------------------------------------------------
-#  QR kod (ek paket olmadan; byte modu, M seviyesi, surum 1-6)
+# QR code (no extra package; byte mode, level M, versions 1-6)
 # --------------------------------------------------------------------------
-_ECC_M = [0, 10, 16, 26, 18, 24, 16]      # blok basina hata duzeltme kelimesi
-_BLK_M = [0, 1, 1, 1, 2, 2, 4]            # blok sayisi
+_ECC_M = [0, 10, 16, 26, 18, 24, 16]      # error correction codewords per block
+_BLK_M = [0, 1, 1, 1, 2, 2, 4]            # number of blocks
 
 
 def _gf_mul(x, y):
@@ -1806,7 +1806,7 @@ def qr_matrix(text):
             break
     else:
         raise ValueError("metin QR icin cok uzun")
-    # --- veri bitleri
+    # --- data bits
     bits = [0, 1, 0, 0] + [(len(data) >> i) & 1 for i in range(7, -1, -1)]
     for b in data:
         bits += [(b >> i) & 1 for i in range(7, -1, -1)]
@@ -1817,7 +1817,7 @@ def qr_matrix(text):
     while len(cw) < cap:
         cw.append(pad)
         pad ^= 0xEC ^ 0x11
-    # --- hata duzeltme + bloklari harmanla
+    # --- error correction + interleaving blocks
     nblk, ecl = _BLK_M[ver], _ECC_M[ver]
     raw = _raw_modules(ver) // 8
     nshort, shortlen = nblk - raw % nblk, raw // nblk
@@ -1832,7 +1832,7 @@ def qr_matrix(text):
         blocks.append(dat + ecc)
     final = [blk[i] for i in range(len(blocks[0])) for j, blk in enumerate(blocks)
              if i != shortlen - ecl or j >= nshort]
-    # --- matris
+    # --- matrix
     size = ver * 4 + 17
     mod = [[False] * size for _ in range(size)]
     fun = [[False] * size for _ in range(size)]
@@ -1857,7 +1857,7 @@ def qr_matrix(text):
                 setf(a + dx, a + dy, max(abs(dx), abs(dy)) != 1)
 
     def format_bits(mask):
-        d = (0 << 3) | mask                       # M seviyesi = 00
+        d = (0 << 3) | mask                       # level M = 00
         rem = d
         for _ in range(10):
             rem = (rem << 1) ^ ((rem >> 9) * 0x537)
@@ -1933,14 +1933,14 @@ def qr_matrix(text):
         pm = penalty()
         if best_p is None or pm < best_p:
             best, best_p = m, pm
-        apply(m)                                  # geri al
+        apply(m)                                  # undo
     apply(best)
     format_bits(best)
     return mod
 
 
 def qr_text(text, border=2):
-    """QR'i yarim blok karakterlerle konsola cizer (siyah zemin ustune beyaz)."""
+    """Draw the QR in the console with half-block characters (white on black)."""
     m = qr_matrix(text)
     n = len(m) + 2 * border
     light = lambda x, y: not (border <= x < n - border and border <= y < n - border
@@ -1957,7 +1957,7 @@ def qr_text(text, border=2):
 
 
 # --------------------------------------------------------------------------
-#  Baslatma: masaustu penceresi (varsayilan) ya da konsol (--console)
+# Startup: desktop window (default) or console (--console)
 # --------------------------------------------------------------------------
 def start_server():
     MEDIA.start()
@@ -1978,7 +1978,7 @@ def screen_status():
     return True, L("hazır") if dxcam is not None else L("hazır (yavaş yakalama)")
 
 
-# --- Windows acilisinda baslat (kayit defteri, sadece bu kullanici)
+# --- start with Windows (registry, this user only)
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
@@ -2016,16 +2016,16 @@ def autostart_set(on):
 
 
 def _dwm_titlebar(root, bg_hex, fg_hex):
-    """Windows 10/11: baslik cubugunu pencereyle ayni renge boya (beyaz bar olmasin)."""
+    """Windows 10/11: paint the title bar in the window color (no white bar)."""
     if not IS_WIN:
         return
     try:
         hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
         dwm = ctypes.windll.dwmapi
         one = ctypes.c_int(1)
-        dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(one), 4)            # koyu mod (Win10 20H1+)
+        dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(one), 4)            # dark mode (Win10 20H1+)
         cref = lambda h: ctypes.c_int(int(h[5:7], 16) << 16 | int(h[3:5], 16) << 8 | int(h[1:3], 16))
-        for attr, col in ((35, bg_hex), (34, bg_hex), (36, fg_hex)):         # baslik, kenar, yazi rengi (Win11)
+        for attr, col in ((35, bg_hex), (34, bg_hex), (36, fg_hex)):         # caption, border, text color (Win11)
             c = cref(col)
             dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(c), 4)
     except Exception:
@@ -2033,7 +2033,7 @@ def _dwm_titlebar(root, bg_hex, fg_hex):
 
 
 def _make_tray(cmd):
-    """Saat yanindaki tepsi ikonu. pystray yoksa None (o zaman carpi programi kapatir)."""
+    """System tray icon. None without pystray (then the close button quits the program)."""
     try:
         import io
         import pystray
@@ -2059,7 +2059,7 @@ def run_gui():
     import tkinter.font
     from tkinter import messagebox
 
-    # Telefon arayuzuyle ayni renkler (page_part.py > :root)
+    # Same colors as the phone UI (:root in PAGE)
     BG, CARD, KEY_BG, KEY_ON, LINE = "#171a18", "#1f2321", "#292e2b", "#3b423d", "#2b302d"
     TX, MUTE, FAINT = "#e8e6df", "#a9ada1", "#8a8f83"
     SAGE, SAGE_DIM, INK, ROSE = "#a9c9a4", "#2f3b2e", "#171a18", "#dba29e"
@@ -2086,8 +2086,8 @@ def run_gui():
         return
     ips = lan_ips()
     url = f"http://{ips[0]}:{PORT}/?k={KEY}"
-    ui = {}                      # dil degisince yeniden kurulan arayuz parcalari
-    history = []                 # olay kaydi (yeniden kurulunca korunur)
+    ui = {}                      # UI parts that are rebuilt when the language changes
+    history = []                 # event log (kept across rebuilds)
     installing = [False]
     auto = tk.BooleanVar(value=autostart_get())
     dbg = tk.BooleanVar(value=DEBUG)
@@ -2209,7 +2209,7 @@ def run_gui():
 
         W, pad = px(436), px(18)
 
-        # --- ust: logo, ad, baglanti durumu
+        # --- top: logo, name, connection status
         head = tk.Frame(wrap, bg=BG)
         head.pack(fill="x", padx=(pad - px(4), 0))
         if icon is not None:
@@ -2227,7 +2227,7 @@ def run_gui():
                     st.create_text(px(26), sh_ // 2, text=L("Bağlı değil"), anchor="w", fill=MUTE, font=(SANS, 10)))
         ui["st_on"] = None
 
-        # --- baglanma karti: solda QR, sagda adimlar, altta link
+        # --- connect card: QR on the left, steps on the right, link below
         m = qr_matrix(url)
         n = len(m)
         cell = max(4, px(186) // n)
@@ -2250,14 +2250,14 @@ def run_gui():
             t = qc.create_text(sx + px(22), y, text=step, anchor="nw", fill=TX, font=(SANS, 11), width=sw)
             items.append(t)
             y = qc.bbox(t)[3] + px(16)
-        for it in items:                                  # adimlari QR'a gore dikey ortala
+        for it in items:                                  # center the steps vertically against the QR
             qc.move(it, 0, pad + (tile - (y - px(16))) // 2)
         ly = pad + tile + px(14) + px(17)
         qc.create_text(pad, ly, text=url.replace("http://", ""), anchor="w", fill=MUTE, font=(SANS, 10))
         ui["cbtn"] = pill_button(qc, L("Kopyala"), copy, CARD, width_of=[L("Kopyalandı")])
         qc.create_window(W - px(12), ly, window=ui["cbtn"], anchor="e")
 
-        # --- durum
+        # --- status
         rows = {}
         stf = tk.Frame(wrap, bg=BG)
         stf.pack(fill="x", padx=pad, pady=(px(6), 0))
@@ -2275,7 +2275,7 @@ def run_gui():
             row.btn.pack(side="right", padx=(0, px(10)))
         tk.Frame(wrap, bg=LINE, height=1).pack(fill="x", padx=pad, pady=px(12))
 
-        # --- olaylar
+        # --- events
         lh = tk.Frame(wrap, bg=BG)
         lh.pack(fill="x", padx=pad, pady=(0, px(4)))
         tk.Label(lh, text=L("Olaylar"), bg=BG, fg=MUTE, font=(SANS, 10)).pack(side="left")
@@ -2292,7 +2292,7 @@ def run_gui():
         ui["log"] = box
         tk.Frame(wrap, bg=LINE, height=1).pack(fill="x", padx=pad, pady=(px(8), px(14)))
 
-        # --- alt: baslangic, dil, cikis
+        # --- bottom: autostart, language, quit
         foot = tk.Frame(wrap, bg=BG)
         foot.pack(fill="x", padx=(pad, 0))
         if IS_WIN:
@@ -2314,7 +2314,7 @@ def run_gui():
     def breathe():
         st = ui.get("st")
         if st and ui.get("st_on") and st[0].winfo_exists():
-            t = (1 - math.cos(time.time() * 2 * math.pi / 3.2)) / 2      # 3.2 sn'lik yumusak dalga
+            t = (1 - math.cos(time.time() * 2 * math.pi / 3.2)) / 2      # soft 3.2 s wave
             st[0].itemconfig(st[1], fill=mix(SAGE_DIM, "#3a4a39", t))
             st[0].itemconfig(st[2], fill=mix(SAGE, "#d8ead2", t))
         root.after(60, breathe)
@@ -2347,7 +2347,7 @@ def run_gui():
             except Exception:
                 pass
 
-    # --- tepsi
+    # --- tray
     tray_note = [False]
 
     def show():
@@ -2403,7 +2403,7 @@ def run_gui():
     breathe()
     tick()
     root.update_idletasks()
-    if not ("--min" in _ARGS and tray):          # Windows acilisinda dogrudan tepside basla
+    if not ("--min" in _ARGS and tray):          # started with Windows: go straight to the tray
         root.deiconify()
         root.after(30, lambda: _dwm_titlebar(root, BG, TX))
         if "--min" in _ARGS:
@@ -2427,8 +2427,8 @@ def _port_free():
 
 
 def handover():
-    """Program zaten aciksa: ayni surumse onun penceresini one getir (False = biz cikalim).
-    Eski bir surumse onu kapat, yerine biz acilalim (True)."""
+    """If the program is already running: bring its window forward when it is the same version (False = we exit).
+    Close it and take over when it is an older version (True)."""
     import urllib.request
     base = "http://127.0.0.1:%d/%%s?k=%s" % (PORT, KEY)
     try:
@@ -2451,7 +2451,7 @@ def handover():
         if _port_free():
             return True
         time.sleep(0.2)
-    if IS_WIN and FROZEN:    # cok eski surum (_quit bilmiyor): ayni adli diger kopyalari kapat
+    if IS_WIN and FROZEN:    # very old version (doesn't know _quit): close other copies with the same name
         me = {os.getpid(), os.getppid()}
         try:
             out = subprocess.run(["tasklist", "/FO", "CSV", "/NH", "/FI", "IMAGENAME eq " + os.path.basename(sys.executable)],
@@ -2475,8 +2475,8 @@ def main_console():
     ensure_screen_deps()
     srv, err = start_server()
     if srv is None:
-        print(f"Port {PORT} açılamadı ({err}). Program zaten açık olabilir.")
-        input("Kapatmak için Enter...")
+        print(f"Couldn't open port {PORT} ({err}). The program may already be running.")
+        input("Press Enter to close...")
         return
     ips = lan_ips()
     url = f"http://{ips[0]}:{PORT}/?k={KEY}"
@@ -2485,14 +2485,14 @@ def main_console():
         print(qr_text(url))
     except Exception:
         pass
-    print("  PC Remote çalışıyor")
-    print("  iPhone kamerasıyla QR'ı okut, çıkan linke dokun. Ya da linki elle aç:\n")
+    print("  PC Remote is running")
+    print("  Scan the QR code with your iPhone camera and tap the link, or open it by hand:\n")
     print(f"     {url}\n")
     if copy_to_clipboard(url):
-        print("  (Link panoya da kopyalandı.)")
-    print("  Canlı ekran: " + screen_status()[1])
-    print("  Dokunmatik ekran: " + ("hazır" if TOUCH.ok else "yok (fare ile taklit edilecek)"))
-    print("  Kapatmak için bu pencereyi kapat.\n", flush=True)
+        print("  (The link is also on the clipboard.)")
+    print("  Screen: " + screen_status()[1])
+    print("  Touch: " + (L("hazır") if TOUCH.ok else L("fare gibi çalışır")))
+    print("  Close this window to quit.\n", flush=True)
     try:
         while True:
             time.sleep(3600)
@@ -2502,7 +2502,7 @@ def main_console():
 
 def main():
     global TOUCH
-    if "--write-icon" in _ARGS:          # exe_yap.bat: guncel logoyu .ico olarak yaz
+    if "--write-icon" in _ARGS:          # build_exe.bat: write the current logo as .ico
         with open(_ARGS[_ARGS.index("--write-icon") + 1], "wb") as f:
             f.write(ICON_ICO)
         return
@@ -2518,7 +2518,7 @@ def main():
         return main_console()
     if not handover():
         return
-    if IS_WIN and FROZEN:                # Explorer'a "ikonlar degisti" de (eski logo onbellekte kalmasin)
+    if IS_WIN and FROZEN:                # tell Explorer the icons changed (so the old logo doesn't stay cached)
         try:
             ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x1000, None, None)
         except Exception:
@@ -2529,7 +2529,7 @@ def main():
 
 
 # --------------------------------------------------------------------------
-#  Telefon arayuzu
+#  Phone UI
 # --------------------------------------------------------------------------
 BAD_PAGE = """<!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>PC Remote</title></head>
@@ -2553,9 +2553,9 @@ PAGE = r"""<!DOCTYPE html>
 <link rel="icon" type="image/png" href="/icon.png?v=1.6">
 <title>PC Remote</title>
 <style>
-/* ===== tasarim sistemi: PC penceresiyle ayni renkler (main_part.py > run_gui) =====
-   renk: zemin < yuzey < tus < basili; tek vurgu adacayi, tek uyari gul
-   yazi: 12 / 14 / 16 / 22    kose: 12 / 16 / 26    bosluk: 4'un katlari */
+/* ===== design system: same colors as the PC window (run_gui) =====
+   color: background < surface < key < pressed; one accent (sage), one warning (rose)
+   type: 12 / 14 / 16 / 22    radius: 12 / 16 / 26    base spacing: 4 */
 :root{--bg:#171a18;--s1:#1f2321;--s2:#292e2b;--s3:#3b423d;
   --tx:#e8e6df;--tx2:#a9ada1;--tx3:#8a8f83;--ac:#a9c9a4;--acd:#2f3b2e;--ink:#171a18;--bad:#dba29e;
   --glass:rgba(31,35,33,.86);--track:rgba(232,230,223,.15);
@@ -2567,15 +2567,15 @@ PAGE = r"""<!DOCTYPE html>
 html,body{margin:0;height:100%;background:var(--bg);color:var(--tx);overflow:hidden;overscroll-behavior:none;font:500 14px/1.35 var(--font)}
 [hidden]{display:none!important}
 button{font:inherit;font-weight:600;color:inherit;border:0;background:none;padding:0;margin:0;touch-action:manipulation;cursor:pointer}
-button *{pointer-events:none}                 /* ikon degisirken dokunus dugmede kalsin */
+button *{pointer-events:none}                 /* keep the touch on the button while its icon changes */
 svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;display:block}
 i[data-ic]{display:grid;place-items:center}
 
-/* ---- iskelet ---- */
+/* ---- layout ---- */
 #app{position:fixed;inset:0;gap:10px;padding:calc(var(--st) + 6px) calc(var(--sr) + 10px) calc(var(--sb) + 8px) calc(var(--sl) + 10px)}
 #app.port{display:flex;flex-direction:column}
 #app.port>*{flex:none}
-/* dikeyde her sey biraz asagida: ust cubuk basparmaga yaklassin */
+/* portrait: everything sits a bit lower so the top bar is closer to the thumb */
 #app.port:not(.screen):not(.kbo){padding-top:calc(var(--st) + clamp(10px,5.6vh,46px));padding-bottom:calc(var(--sb) + 18px)}
 #app.port.kbo{gap:8px;padding-bottom:8px}
 #app.port>#pad,#app.port>#player{flex:1;min-height:0}
@@ -2593,11 +2593,11 @@ i[data-ic]{display:grid;place-items:center}
 #app.screen>#ltb{display:grid}
 #app.screen.kbo>#ltb{display:none}
 #app.screen.kbo>#skeys{display:grid}
-/* sekme gecisi: kisa, dokunusu bekletmez */
+/* tab change: short, never delays a touch */
 @keyframes in{from{opacity:.25;transform:translateY(6px)}}
 #app.sw>#keys,#app.sw>#pad,#app.sw>#deck,#app.sw>#btns,#app.sw>#player{animation:in .18s ease-out}
 
-/* ---- ortak parcalar: basinca aninda, birakinca yumusak ---- */
+/* ---- shared parts: instant on press, soft on release ---- */
 .k,.mb,.ib,.pb,.pk,.tile,.pbtn,.chip,#acb{transition:background-color .2s,color .2s,transform .2s}
 .k.on,.mb.on,.pb.on,.pk.on,.tile.on,.ib:active,.pbtn:active,.chip:active,#acb:active{transition-duration:0s;transform:scale(.95)}
 .k,.mb,.pk,.tile{background:var(--s2);color:var(--tx);display:grid;place-items:center}
@@ -2608,7 +2608,7 @@ i[data-ic]{display:grid;place-items:center}
 .seg button{height:36px;border-radius:var(--r1);font-size:14px;color:var(--tx2);padding:0 10px;white-space:nowrap;transition:color .2s,background-color .2s;position:relative}
 .seg button.sel{color:var(--ac);background:var(--acd)}
 
-/* ---- ust cubuk ---- */
+/* ---- top bar ---- */
 #top{display:grid;grid-template-columns:52px minmax(0,1fr) 44px;align-items:center;gap:6px}
 #pill{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--tx3);font-variant-numeric:tabular-nums;white-space:nowrap}
 #dot{width:8px;height:8px;border-radius:50%;background:var(--bad);animation:br 1.6s ease-in-out infinite;flex:none}
@@ -2649,7 +2649,7 @@ i[data-ic]{display:grid;place-items:center}
 @keyframes chg{to{opacity:.85;transform:scale(1)}}
 @keyframes tap{from{opacity:.9;transform:scale(.35)}to{opacity:0;transform:scale(1.25)}}
 
-/* ---- baglanti yok: kisa kopmalarda titremesin diye biraz bekler, gelince hemen kalkar ---- */
+/* ---- offline: waits a moment so short drops don't flicker, goes away at once ---- */
 #off{position:absolute;left:24px;right:24px;top:50%;transform:translateY(-50%);z-index:15;display:grid;justify-items:center;gap:6px;text-align:center;
   opacity:0;pointer-events:none}
 #off b{font-size:16px;font-weight:600}
@@ -2660,7 +2660,7 @@ i[data-ic]{display:grid;place-items:center}
 #app.off #off{opacity:1;transition:opacity .3s .8s}
 #app.off>#keys,#app.off>#pad,#app.off>#deck,#app.off>#btns,#app.off>#vbox,#app.off #pl,#app.off #pr{opacity:.07;transition:opacity .3s .8s}
 
-/* ---- yazma cubugu ---- */
+/* ---- typing bar ---- */
 #tbar{display:none;grid-area:tbar;align-items:center;gap:6px;min-width:0}
 #app.typing>#tbar{display:flex}
 #tw{position:relative;flex:1;min-width:0;height:44px;border-radius:var(--r1);background:var(--s2);overflow:hidden}
@@ -2675,7 +2675,7 @@ i[data-ic]{display:grid;place-items:center}
 #txt{position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;border:0;padding:0;font-size:16px;caret-color:transparent}
 #hapl{position:fixed;left:-200px;top:0;opacity:0;pointer-events:none}
 
-/* ---- oynatici ---- */
+/* ---- player ---- */
 #player{grid-area:player;min-height:0;min-width:0;position:relative;gap:16px;flex-direction:column}
 #pbg{position:fixed;inset:-60px;z-index:-1;background-size:cover;background-position:center;filter:blur(60px) saturate(1.1);opacity:0;transition:opacity .6s;
   pointer-events:none;-webkit-transform:translateZ(0);-webkit-mask-image:linear-gradient(#000 25%,transparent 80%);mask-image:linear-gradient(#000 25%,transparent 80%)}
@@ -2740,7 +2740,7 @@ i[data-ic]{display:grid;place-items:center}
 #app.land #pp{width:62px;height:62px}#app.land .pb:not(#pp){height:44px}#app.land .pb.j b{top:17px}
 #app.land .pk{height:46px;gap:1px}
 
-/* ---- ekran modu ---- */
+/* ---- screen mode ---- */
 #vbox{position:relative;background:#000;overflow:hidden;touch-action:none}
 #app.screen #vbox{position:absolute;inset:0}
 #cv{position:absolute;inset:0;width:100%;height:100%;display:block}
@@ -2771,12 +2771,12 @@ i[data-ic]{display:grid;place-items:center}
 #app.port #ltb small{display:block;font-size:12px;font-weight:500;color:var(--tx2)}
 #app.port #ltb .ib.on small{color:inherit}
 #app.port #lst{grid-column:1/-1}
-/* yatayda goruntunun disindaki siyah seritte, centigin olmadigi tarafta */
+/* landscape: in the black strip beside the picture, on the side without the notch */
 #app.land #ltb{right:10px;top:50%;transform:translateY(-50%);gap:6px;justify-items:center}
 #app.land.nr #ltb{right:auto;left:10px}
 #app.land #ltb .ib{width:48px;height:48px;background:var(--glass)}
 #app.land #lst{width:52px}
-/* ekran modunda yazma */
+/* typing in screen mode */
 #app.screen #tbar{position:absolute;z-index:7}
 #app.screen.port #tbar{left:10px;right:10px;top:calc(var(--st) + 8px)}
 #app.screen.port.typing #vbox{top:calc(var(--st) + 60px)}
@@ -2790,7 +2790,7 @@ i[data-ic]{display:grid;place-items:center}
 #app.screen.kbo.land #vbox{bottom:54px}
 #app.screen.kbo.port #vbox{bottom:102px}
 
-/* ---- alt sayfalar ---- */
+/* ---- bottom sheets ---- */
 #scrim{position:absolute;inset:0;background:rgba(10,12,11,.6);opacity:0;pointer-events:none;transition:opacity .22s;z-index:20}
 #scrim.on{opacity:1;pointer-events:auto}
 .sheet{position:absolute;left:0;right:0;bottom:0;margin:0 auto;width:min(640px,100%);max-height:82%;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;
@@ -2810,7 +2810,7 @@ i[data-ic]{display:grid;place-items:center}
 .tile small{font-size:12px;font-weight:500;color:var(--tx2)}
 .tile small svg{width:18px;height:18px}
 .tiles .tile:last-child:nth-child(3n+1){grid-column:1/-1}
-.mini{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}   /* F1-F4, F5-F8, F9-F12: klavyedeki gibi */
+.mini{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}   /* F1-F4, F5-F8, F9-F12: like on a keyboard */
 .mini .tile{min-height:44px;padding:4px 0}
 .sh-h+.group{margin-top:8px}
 .group{background:var(--s2);border-radius:var(--r2);padding:4px 14px}
@@ -2836,7 +2836,7 @@ textarea{width:100%;min-height:80px;resize:none;border:0;border-radius:var(--r2)
 .pbtn{height:48px;padding:0 20px;border-radius:var(--r2);background:var(--ac);color:var(--ink);font-size:16px}
 .foot{font-size:12px;color:var(--tx3);margin:14px 2px 0;line-height:1.5}
 
-/* ---- ana ekrana ekle bilgisi ---- */
+/* ---- add to home screen info ---- */
 #inst{position:absolute;left:10px;right:10px;bottom:calc(var(--sb) + 10px);z-index:19;display:flex;gap:12px;align-items:center;padding:14px;border-radius:var(--r3);
   background:var(--s2);box-shadow:0 12px 40px rgba(0,0,0,.45);max-width:560px;margin:0 auto}
 #app.screen #inst{display:none}
@@ -3086,7 +3086,7 @@ const now = () => performance.now();
 const app = $('app'), txt = $('txt'), txc = $('txc');
 const kbActive = () => document.activeElement === txt || document.activeElement === txc;
 if (S.lang !== 'tr' && S.lang !== 'en') S.lang = /^tr/i.test(navigator.language || '') ? 'tr' : 'en';
-/* ---------- dil / language ---------- */
+/* ---------- language ---------- */
 const EN = {
   'Oynatıcı': 'Player', 'Ekran': 'Screen', 'Sol': 'Left', 'Sağ': 'Right', 'Klavye': 'Keyboard', 'Ayarlar': 'Settings',
   'Bağlanıyor…': 'Connecting…', "PC'ye ulaşılamıyor": "Can't reach the PC",
@@ -3112,7 +3112,7 @@ const EN = {
   'Klavyeyi kapat': 'Close keyboard', 'Otomatik düzeltme': 'Autocorrect',
   'Adres: ': 'Address: ', ' (kalıcı)': ' (permanent)', ' (değişebilir)': ' (may change)', ' (ana)': ' (main)', 'Monitör ': 'Monitor ', ' · Yakalama: ': ' · Capture: '
 };
-const LG = rows => '<div class="lg">' + rows.map(x => '<b>' + x[0] + '</b><span>' + x[1] + '</span>').join('') + '</div>';   // hareket -> ne yapar
+const LG = rows => '<div class="lg">' + rows.map(x => '<b>' + x[0] + '</b><span>' + x[1] + '</span>').join('') + '</div>';   // gesture -> what it does
 const RICH = {
   hint: [LG([['Kaydır', 'imleç'], ['Dokun', 'tık'], ['Basılı tut', 'sağ tık'], ['Tut, sonra kaydır', 'sürükle'], ['İki parmakla kaydır', 'sayfa'], ['İki parmakla dokun', 'sağ tık']]),
          LG([['Slide', 'pointer'], ['Tap', 'click'], ['Hold', 'right-click'], ['Hold, then slide', 'drag'], ['Slide two fingers', 'scroll'], ['Tap two fingers', 'right-click']])],
@@ -3142,7 +3142,7 @@ function applyLang() {
   $$('[data-a]').forEach(el => { el.setAttribute('aria-label', t(el.dataset.a)); });
 }
 
-/* ---------- ikonlar ---------- */
+/* ---------- icons ---------- */
 const IC = {
   pad: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 15h18M12 15v5"/>',
   set: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/>',
@@ -3177,15 +3177,15 @@ const IC = {
 function icon(el, n) { el.innerHTML = '<svg viewBox="0 0 24 24">' + (IC[n] || '') + '</svg>'; }
 $$('[data-ic]').forEach(el => icon(el, el.dataset.ic));
 
-/* ---------- titresim (iOS 18+: gizli switch hilesi) ---------- */
+/* ---------- haptics (iOS 18+: hidden switch trick) ---------- */
 const hapl = $('hapl');
 function haptic() { if (!S.haptic || kbActive() || document.activeElement === $('ta')) return; try { hapl.click(); } catch (e) {} }
 
-/* ---------- baglanti ---------- */
+/* ---------- connection ---------- */
 let ws = null, retry = 0, lastSeen = 0, rtt = 0, fps = 0, fcount = 0, online = false;
 let INFO = { ok: true, mons: [], mon: 0, be: '' };
 const raw = m => { if (ws && ws.readyState === 1) ws.send(m); };
-// tik, dokunma ve tuslar PC'deki yazma yerini degistirebilir: duzeltme takibini sifirla ki yanlis yer silinmesin
+// clicks, touches and keys can move the caret on the PC: reset correction tracking so the wrong text isn't deleted
 const send = m => { if (/^[cbTkt],/.test(m)) { flushEnter(); resetC(); } raw(m); };
 let offAt = now(), wasOn = false;
 function pill() {
@@ -3242,7 +3242,7 @@ setInterval(() => {
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { connect(); if (S.mode === 'screen') wake(true); } });
 window.addEventListener('pageshow', connect);
 
-/* ---------- canli ekran: cizim ve gorunum ---------- */
+/* ---------- live screen: drawing and view ---------- */
 const vbox = $('vbox'), cv = $('cv'), ctx = cv.getContext('2d', { alpha: false }), curEl = $('cur');
 let bw = 1, bh = 1, cur = null, bg = null, decoding = false, pending = null, cpos = null, need = false, vgest = false;
 const view = { z: 1, L: 0, T: 0 };
@@ -3407,7 +3407,7 @@ function buildMonitors() {
     (INFO.be ? t(' · Yakalama: ') + INFO.be : '');
 }
 
-/* ---------- mod ---------- */
+/* ---------- mode ---------- */
 let streaming = false;
 function startStream() {
   if (!online) return;
@@ -3462,12 +3462,12 @@ async function wake(on) {
   } catch (e) {}
 }
 
-/* ---------- yerlesim ---------- */
+/* ---------- layout ---------- */
 const mqL = matchMedia('(orientation: landscape)');
 function layout() {
   const land = mqL.matches, scr = S.mode === 'screen';
   app.classList.toggle('land', land); app.classList.toggle('port', !land); app.classList.toggle('screen', scr); app.classList.toggle('player', S.mode === 'player');
-  app.classList.toggle('nr', window.orientation === -90);   // centik sagda: arac cubugu sola
+  app.classList.toggle('nr', window.orientation === -90);   // notch on the right: toolbar goes left
   fitArt();
   measure();
   rotHint();
@@ -3476,7 +3476,7 @@ if (mqL.addEventListener) mqL.addEventListener('change', layout); else mqL.addLi
 window.addEventListener('resize', layout);
 if (window.ResizeObserver) new ResizeObserver(measure).observe(vbox);
 
-/* ---------- fare matematigi ---------- */
+/* ---------- mouse math ---------- */
 let rx = 0, ry = 0, wx = 0, wy = 0, inert = 0, lastTap = null;
 function move(dx, dy) {
   const f = S.sens * (1 + Math.min(Math.hypot(dx, dy), 40) * 0.05);
@@ -3506,7 +3506,7 @@ function startInertia(v, lt) {
   inert = requestAnimationFrame(step);
 }
 
-/* ---------- PC'ye gercek dokunuslar (dokunmatik monitor gibi) ---------- */
+/* ---------- real touches on the PC (like a touch monitor) ---------- */
 const fwd = new Map();   // touch.identifier -> { slot, n }
 const ent = (k, v) => k + ':' + v.slot + ':' + Math.round(v.n[0] * 10000) + ':' + Math.round(v.n[1] * 10000);
 const fwdSend = l => { if (l.length) send('T,' + l.join(';')); };
@@ -3517,14 +3517,14 @@ function freeSlot() {
 }
 function cancelFwd() { const l = []; fwd.forEach(v => l.push(ent('c', v))); fwd.clear(); fwdSend(l); }
 let touchAct = 0;
-// Parmak hareketsiz dururken dokunusu canli tut; ama 2.5 sn hic dokunma olayi gelmediyse (iOS
-// parmagin kalktigini bildirmeyi kacirdiysa) iptal et ki PC'de basili kalmasin.
+// Keep a touch alive while the finger is still, but cancel it after 2.5 s without any touch event (iOS
+// may have missed reporting the lift), so it doesn't stay pressed on the PC.
 setInterval(() => {
   if (!fwd.size) return;
   if (now() - touchAct > 2500) { cancelFwd(); return; }
   const l = []; fwd.forEach(v => l.push(ent('m', v))); fwdSend(l);
 }, 400);
-// Ekranda artik olmayan parmaklari her dokunma olayinda kaldir
+// On every touch event, drop fingers that are no longer on the screen
 function reconcile(e) {
   touchAct = now();
   if (!fwd.size) return;
@@ -3537,7 +3537,7 @@ function reconcile(e) {
 ['touchstart', 'touchmove', 'touchend', 'touchcancel'].forEach(t => document.addEventListener(t, reconcile, { passive: true }));
 document.addEventListener('visibilitychange', () => { if (document.hidden) cancelFwd(); });
 
-/* ---------- dokunma yuzeyi (touchpad ve canli ekran ortak) ---------- */
+/* ---------- touch surface (shared by touchpad and live screen) ---------- */
 function surface(el, ring, isVideo) {
   const last = new Map(), pool = [];
   let g = null, rect = null;
@@ -3598,7 +3598,7 @@ function surface(el, ring, isVideo) {
       fwdSend(l);
     }
     if (tt.length >= 2) {
-      if (g.ts && !g.intercept) { g.intercept = true; cancelFwd(); }   // iki parmak: telefonda yakinlastir/gezin
+      if (g.ts && !g.intercept) { g.intercept = true; cancelFwd(); }   // two fingers: zoom / move around on the phone
       clearTimeout(g.timer); ringOff();
       const s = two(tt);
       g.two = { c0: s.c, d0: s.d, c: s.c, d: s.d, mode: g.two ? g.two.mode : null, moved: g.two ? g.two.moved : 0 };
@@ -3656,7 +3656,7 @@ function surface(el, ring, isVideo) {
       if (T.mode === 'pinch') { zoomAt(s.c, s.d / (T.d || s.d)); panBy(dc); g.zoomed = true; }
       else if (T.mode === 'pan') { panBy(dc); g.zoomed = true; }
       else if (T.mode === 'scroll') {
-        if (!g.scroll && isVideo) sendAbs(normPt(s.c));   // tekerlek parmaklarin altindaki pencereye gitsin
+        if (!g.scroll && isVideo) sendAbs(normPt(s.c));   // the wheel goes to the window under the fingers
         g.scroll = true; vel(dc[0], dc[1]); wheel(dc[0], dc[1]);
       }
       T.c = s.c; T.d = s.d;
@@ -3703,14 +3703,14 @@ function surface(el, ring, isVideo) {
   el.addEventListener('touchcancel', e => end(e, true), opt);
 }
 surface($('pad'), $('pring'), false);
-$('pad').addEventListener('touchstart', () => $('pad').classList.add('used'), { passive: true });   // yardim yazisi ilk dokunusta cekilir
+$('pad').addEventListener('touchstart', () => $('pad').classList.add('used'), { passive: true });   // the help text goes away on the first touch
 surface(vbox, $('vring'), true);
 const zc = $('zchip');
 zc.addEventListener('touchstart', e => e.stopPropagation(), { passive: true });
 zc.addEventListener('touchend', e => { e.preventDefault(); e.stopPropagation(); resetView(); haptic(); }, opt);
 zc.addEventListener('click', resetView);
 
-/* ---------- Ctrl / Alt / Shift: bir sonraki tusa uygulanir ---------- */
+/* ---------- Ctrl / Alt / Shift: applied to the next key ---------- */
 const mods = new Set(), modBtns = $$('[data-mod]');
 function takeMods() {
   const m = [...mods].join('+');
@@ -3723,7 +3723,7 @@ modBtns.forEach(b => b.addEventListener('touchstart', e => {
   if (mods.has(m)) { mods.delete(m); b.classList.remove('act'); } else { mods.add(m); b.classList.add('act'); }
 }, opt));
 
-/* ---------- basili tutulabilen tuslar ---------- */
+/* ---------- keys that can be held down ---------- */
 function hold(el, down, up, repeat) {
   let t1 = 0, t2 = 0;
   el.addEventListener('touchstart', e => {
@@ -3741,8 +3741,8 @@ $$('#keys [data-k], #deck [data-k], #skeys [data-k]').forEach(b => hold(b, () =>
 hold($('lb'), () => send('b,l,1'), () => send('b,l,0'));
 hold($('rb'), () => send('b,r,1'), () => send('b,r,0'));
 
-/* ---------- klavye ---------- */
-const BASE = '\u200B'.repeat(8);   // gorunmez dolgu: alan bos kalmasin ki Backspace yakalansin
+/* ---------- keyboard ---------- */
+const BASE = '\u200B'.repeat(8);   // invisible padding: keeps the field non-empty so Backspace is caught
 let composing = false, lastKbTouch = 0;
 function resetTxt() { txt.value = BASE; try { txt.setSelectionRange(BASE.length, BASE.length); } catch (e) {} }
 function onText() {
@@ -3765,10 +3765,10 @@ txt.addEventListener('keydown', e => {
   if (e.key === 'Enter' || e.keyCode === 13) { e.preventDefault(); send('k,' + takeMods() + ',enter'); }
 });
 
-/* ---------- otomatik duzeltmeli yazma ----------
-   iPhone duzeltebilsin diye metin alanda kalir. Her degisiklikte eski metinle ortak bas kisim bulunur,
-   PC'de gerisi silinip yenisi yazilir (PC imleci hep metnin sonundadir). */
-const ZW = '\u200B'.repeat(8), FILL = ZW + ' ';   // dolgu: bosken Backspace yakalansin; bosluk kelime siniri olsun
+/* ---------- typing with autocorrect ----------
+   The text stays in the field so the iPhone can correct it. On every change the common start with the old text is
+   found, the rest is deleted on the PC and typed again (the PC caret is always at the end of the text). */
+const ZW = '\u200B'.repeat(8), FILL = ZW + ' ';   // padding: catches Backspace when empty; the space acts as a word boundary
 let bodyC = '', compC = false, entT = 0;
 const segm = window.Intl && Intl.Segmenter ? new Intl.Segmenter() : null;
 const units = s => segm ? Array.from(segm.segment(s), x => x.segment) : Array.from(s);
@@ -3782,12 +3782,12 @@ function resetC() { if (bodyC || txc.value !== FILL) setC(''); }
 function dropLast() { if (!bodyC) return false; setC(units(bodyC).slice(0, -1).join('')); return true; }
 function flushEnter() { if (!entT) return; clearTimeout(entT); entT = 0; raw('k,,enter'); resetC(); }
 function onC() {
-  if (!online) { resetC(); return; }              // baglanti yokken yazilan PC'ye gitmedi: takip etme
+  if (!online) { resetC(); return; }              // typed while disconnected, never reached the PC: don't track it
   const v = txc.value, old = bodyC;
   let lost = 0, body;
   if (v.startsWith(FILL)) body = clean(v.slice(FILL.length));
-  else if (old) body = clean(v).replace(/^ /, '');   // tumunu sec + sil/yaz
-  else if (v === ZW + '. ') body = ' ';              // iOS cift bosluk -> nokta, dolgudaki bosluk yuzunden
+  else if (old) body = clean(v).replace(/^ /, '');   // select all + delete/type
+  else if (v === ZW + '. ') body = ' ';              // iOS double space -> period, caused by the space in the padding
   else {
     let p = 0; while (p < FILL.length && v[p] === FILL[p]) p++;
     lost = Math.min(8, FILL.length - p); body = clean(v.slice(p));
@@ -3796,7 +3796,7 @@ function onC() {
   let p = 0; while (p < a.length && p < b.length && a[p] === b[p]) p++;
   const back = lost || a.length - p, add = b.slice(p).join('');
   if (!back && !add) { if (body !== old || !v.startsWith(FILL)) setC(body); return; }
-  if (entT && !back) {                              // Enter'dan sonra gelen yeni harf: once Enter
+  if (entT && !back) {                              // new letter after Enter: send Enter first
     flushEnter(); raw('t,' + add); setC(add); return;
   }
   if (mods.size) {
@@ -3807,7 +3807,7 @@ function onC() {
   if (back && add) raw('R,' + back + ',' + add);
   else if (add) raw('t,' + add);
   else for (let i = 0; i < back; i++) raw('k,,back');
-  if (entT) { flushEnter(); return; }               // Enter'la birlikte gelen duzeltme uygulandi
+  if (entT) { flushEnter(); return; }               // the correction that came with Enter has been applied
   bodyC = body; $('tph1').classList.toggle('has', !!body);
   if (!v.startsWith(FILL)) setC(body);
   else if (body.length > 400 && body.endsWith(' ')) setC(body.slice(body.indexOf(' ', body.length - 120) + 1));
@@ -3821,7 +3821,7 @@ txc.addEventListener('keydown', e => {
   e.preventDefault();
   if (mods.size) { send('k,' + takeMods() + ',enter'); return; }
   flushEnter();
-  entT = setTimeout(flushEnter, 40);                // iOS son kelimeyi Enter'la duzeltirse o once gitsin
+  entT = setTimeout(flushEnter, 40);                // if iOS corrects the last word on Enter, that goes first
 });
 const kbBtns = [$('kb'), document.querySelector('#ltb [data-act=kb]'), $('skb'), $('tbx')];
 let swapping = false;
@@ -3836,7 +3836,7 @@ let swapping = false;
     app.classList.remove('typing'); kbBtns.forEach(b => b.classList.remove('on'));
   });
 });
-function openKb() {   // alan odaklanmadan once gorunur olmali: iOS gorunmeyen alanda duzeltme yapmayabilir
+function openKb() {   // the field must be visible before focus: iOS may not autocorrect an invisible field
   app.classList.toggle('corr', S.corr); app.classList.add('typing');
   if (S.corr) { setC(''); txc.focus({ preventScroll: true }); } else { resetTxt(); txt.focus({ preventScroll: true }); }
 }
@@ -3856,7 +3856,7 @@ kbBtns.forEach(b => {
   b.addEventListener('click', () => { if (Date.now() - lastKbTouch > 700) toggleKb(); });
 });
 
-/* ---------- oynatici ---------- */
+/* ---------- player ---------- */
 const pbar = $('pbar'), pvs = $('pvs'), part = $('part');
 let NP = null, npAt = 0, npHold = null, npDrag = null, npSt = null, artSrc = '';
 const hms = ms => {
@@ -3865,20 +3865,20 @@ const hms = ms => {
 };
 const setIc = (b, n) => { if (b.dataset.cur !== n) { b.dataset.cur = n; icon(b.querySelector('i'), n); } };
 function npPos() {
-  const b = npHold && now() < npHold.end ? npHold : { pos: NP.pos, at: npAt };   // yeni konum istendi: PC onaylayana kadar onu goster
+  const b = npHold && now() < npHold.end ? npHold : { pos: NP.pos, at: npAt };   // new position requested: show it until the PC confirms
   return clamp(b.pos + (NP.st ? (now() - b.at) * NP.rate : 0), 0, NP.dur || Infinity);
 }
 function onMedia(js) {
   let n; try { n = JSON.parse(js); } catch (e) { return; }
   if (!n || !NP || n.t !== NP.t || n.id !== NP.id) { npHold = npSt = null; if (npDrag !== null) { npDrag = null; pbar.classList.remove('on'); } }
-  if (n && npSt && now() < npSt.end) n.st = npSt.st;      // duraklat/oynat PC'de islenirken dugme gidip gelmesin
+  if (n && npSt && now() < npSt.end) n.st = npSt.st;      // don't flip the button back and forth while the PC handles play/pause
   NP = n; npAt = now(); drawMedia();
 }
-function fitArt() {   // resmi oranini bozmadan alana sigdir (kucuk kapaklari da buyut)
+function fitArt() {   // fit the cover without distorting it (small covers are scaled up too)
   if (S.mode !== 'player' || part.hidden || !part.naturalWidth) return;
   const b = $('pab'), r = part.naturalWidth / part.naturalHeight, W = b.clientWidth, H = b.clientHeight;
   let w = Math.min(W, H * r), h = w / r;
-  if (w > W * .85) { w = W; h = Math.min(H, W / r); }      // neredeyse siginca kenarlari basliga hizala
+  if (w > W * .85) { w = W; h = Math.min(H, W / r); }      // when it almost fits, align its edges with the title
   part.style.width = Math.floor(w) + 'px'; part.style.height = Math.floor(h) + 'px';
 }
 function noArt(yes) { part.hidden = yes; $('pno').hidden = !yes; $('pbg').classList.toggle('on', !yes); }
@@ -3896,7 +3896,7 @@ function drawMedia() {
   if (src !== artSrc) { artSrc = src; if (src) part.src = src; else { part.removeAttribute('src'); noArt(true); } }
   const sk = !!(n && n.sk);
   $('psk').hidden = $('pbk').hidden = $('pfw').hidden = !sk;
-  $('ppv').disabled = !!n && !n.pv; $('pnx').disabled = !!n && !n.nx;      // bos durumda medya tusu gider
+  $('ppv').disabled = !!n && !n.pv; $('pnx').disabled = !!n && !n.nx;      // with nothing playing, the media key is sent
   setIc($('pp'), n && n.st ? 'pa' : 'pl');
   const sh = $('psh'), rp = $('prp');
   sh.hidden = !n || n.sh == null; sh.classList.toggle('ac', !!(n && n.sh));
@@ -3937,7 +3937,7 @@ hold($('pp'), () => {
 hold($('ppv'), () => send(NP ? 'P,prev' : 'k,,prev')); hold($('pnx'), () => send(NP ? 'P,next' : 'k,,next'));
 hold($('pbk'), () => { if (NP) seek(npPos() - 10000); }); hold($('pfw'), () => { if (NP) seek(npPos() + 10000); });
 hold($('psh'), () => { if (!NP) return; NP.sh = NP.sh ? 0 : 1; send('P,shuffle,' + NP.sh); drawMedia(); });
-hold($('prp'), () => { if (!NP) return; NP.rp = { 0: 2, 2: 1, 1: 0 }[NP.rp]; send('P,repeat,' + NP.rp); drawMedia(); });   // kapali -> hepsi -> tek
+hold($('prp'), () => { if (!NP) return; NP.rp = { 0: 2, 2: 1, 1: 0 }[NP.rp]; send('P,repeat,' + NP.rp); drawMedia(); });   // off -> all -> one
 hold($('prt'), () => {
   if (!NP) return;
   const R_ = [1, 1.25, 1.5, 2, 0.75], i = R_.findIndex(x => Math.abs(x - NP.rate) < 0.01);
@@ -3951,7 +3951,7 @@ pbar.addEventListener('touchmove', e => { e.preventDefault(); if (npDrag === nul
 pbar.addEventListener('touchend', e => { e.preventDefault(); pbar.classList.remove('on'); if (npDrag === null) return; const p = npDrag; npDrag = null; seek(p); }, opt);
 pbar.addEventListener('touchcancel', () => { pbar.classList.remove('on'); npDrag = null; tickMedia(); });
 
-/* ses: dokununca ziplamaz, parmagin kaydigi kadar degisir (ses birden patlamasin) */
+/* volume: doesn't jump on touch, it changes by how far the finger slides (no sudden loud sound) */
 let VOL = null, volHold = 0, vDrag = null, vSent = 0, vT = 0;
 function onVol(js) {
   let v; try { v = JSON.parse(js); } catch (e) { return; }
@@ -3985,7 +3985,7 @@ const vEnd = e => { e.preventDefault(); pvs.classList.remove('on'); if (vDrag &&
 pvs.addEventListener('touchend', vEnd, opt); pvs.addEventListener('touchcancel', vEnd, opt);
 hold($('pmu'), () => { if (!VOL) return; VOL.m = VOL.m ? 0 : 1; volHold = now() + 700; raw('V,m' + VOL.m); drawVol(); });
 
-/* ---------- alt sayfalar ---------- */
+/* ---------- bottom sheets ---------- */
 const scrim = $('scrim');
 function openSheet(id) { closeSheets(); if (kbActive()) document.activeElement.blur(); $(id).classList.add('open'); scrim.classList.add('on'); }
 function closeSheets() { $$('.sheet.open').forEach(s => s.classList.remove('open')); scrim.classList.remove('on'); }
@@ -4012,7 +4012,7 @@ $('taSend').addEventListener('click', () => {
   $('ta').value = ''; haptic();
 });
 
-/* ---------- ekran modu arac cubugu ---------- */
+/* ---------- screen mode toolbar ---------- */
 const ltb = $('ltb');
 let tbT = 0;
 function tbWake() { ltb.classList.remove('idle'); clearTimeout(tbT); tbT = setTimeout(tbIdle, 3000); }
@@ -4035,7 +4035,7 @@ $$('#ltb [data-act]').forEach(b => {
   });
 });
 
-/* ---------- ayarlar ---------- */
+/* ---------- settings ---------- */
 function segBind(id, get, set) {
   const box = $(id);
   const sync = () => box.querySelectorAll('button').forEach(b => b.classList.toggle('sel', b.dataset.v === String(get())));
@@ -4063,17 +4063,17 @@ $('nat').addEventListener('change', e => { S.natural = e.target.checked; save();
 $('ine').addEventListener('change', e => { S.inertia = e.target.checked; save(); });
 $('hap').addEventListener('change', e => { S.haptic = e.target.checked; save(); });
 
-/* ---------- klavye acilinca ekrana sigdir ---------- */
+/* ---------- fit the screen when the keyboard opens ---------- */
 const vv = window.visualViewport;
 function fit() {
   if (!vv) return;
   const kbo = vv.height < window.innerHeight * 0.8;
   app.classList.toggle('kbo', kbo);
-  if (kbo) {   // klavye acikken gorunen alana sigdir
+  if (kbo) {   // keyboard open: fit into the visible area
     app.style.bottom = 'auto';
     app.style.height = vv.height + 'px';
     app.style.transform = 'translateY(' + vv.offsetTop + 'px)';
-  } else {     // normalde tam ekran (ana ekran uygulamasinda altta bosluk kalmasin)
+  } else {     // normally full screen (no gap at the bottom in the home screen app)
     app.style.bottom = ''; app.style.height = ''; app.style.transform = '';
   }
   layout();
@@ -4082,8 +4082,8 @@ if (vv) { vv.addEventListener('resize', fit); vv.addEventListener('scroll', fit)
 document.addEventListener('gesturestart', e => e.preventDefault());
 document.addEventListener('dblclick', e => e.preventDefault());
 
-/* ---------- kalici adres: IP yerine PCADI.local ----------
-   Telefon once adin gercekten bu PC'ye ulastigini dener; ulasmiyorsa (bazi modemler engeller) IP ile devam eder. */
+/* ---------- permanent address: PCNAME.local instead of the IP ----------
+   The phone first checks that the name really reaches this PC; if not (some routers block it) it stays on the IP. */
 const isApp = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches || matchMedia('(display-mode: fullscreen)').matches;
 const isIp = /^\d+\.\d+\.\d+\.\d+$/.test(location.hostname) && !/^127\./.test(location.hostname);
 let addrDone = false;
@@ -4105,7 +4105,7 @@ async function checkAddr() {
   }
 }
 
-/* ---------- ana ekran uygulamasi (adres cubugu olmadan) ---------- */
+/* ---------- home screen app (no address bar) ---------- */
 {
   const ml = document.createElement('link'); ml.rel = 'manifest'; ml.href = '/manifest.webmanifest?k=' + encodeURIComponent(KEY);
   document.head.appendChild(ml);
@@ -4117,7 +4117,7 @@ async function checkAddr() {
   }
 }
 
-/* ---------- basla ---------- */
+/* ---------- start ---------- */
 applyLang();
 syncSettings(); drawMedia(); drawVol();
 tabs();

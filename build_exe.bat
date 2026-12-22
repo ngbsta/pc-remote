@@ -11,14 +11,14 @@ taskkill /F /IM "PC Remote.exe" >nul 2>&1
 timeout /t 1 /nobreak >nul
 
 echo [2/3] Installing packages (first time takes a few minutes) / paketler kuruluyor...
-%PY% -m pip install --upgrade pyinstaller dxcam opencv-python pystray pillow || goto hata
-rem Oynatici sekmesi icin; kurulamazsa sadece calan bilgisi gelmez
+%PY% -m pip install --upgrade pyinstaller dxcam opencv-python pystray pillow || goto failed
+rem For the Player tab; if this fails only the now playing info is missing
 set MEDIA=--collect-all winrt
 %PY% -m pip install --upgrade winrt-runtime winrt-Windows.Media.Control winrt-Windows.Media winrt-Windows.Foundation winrt-Windows.Foundation.Collections winrt-Windows.Storage.Streams || set MEDIA=
 
 echo [3/3] Building PC Remote.exe / olusturuluyor...
-%PY% pc_remote.py --write-icon logo.ico || goto hata
-%PY% -m PyInstaller --noconfirm --clean --onefile --windowed --name "PC Remote" --icon logo.ico --collect-all dxcam %MEDIA% --hidden-import pystray._win32 pc_remote.py || goto hata
+%PY% pc_remote.py --write-icon logo.ico || goto failed
+%PY% -m PyInstaller --noconfirm --clean --onefile --windowed --name "PC Remote" --icon logo.ico --collect-all dxcam %MEDIA% --hidden-import pystray._win32 pc_remote.py || goto failed
 
 del /f /q "PC Remote.exe" >nul 2>&1
 if exist "PC Remote.exe" (
@@ -27,10 +27,10 @@ if exist "PC Remote.exe" (
   pause
   exit /b 1
 )
-copy /y "dist\PC Remote.exe" "PC Remote.exe" >nul || goto hata
+copy /y "dist\PC Remote.exe" "PC Remote.exe" >nul || goto failed
 rmdir /s /q build dist 2>nul
 del /q "PC Remote.spec" 2>nul
-rem Windows'un ikon onbellegini yenile (eski logo gorunmesin)
+rem Refresh the Windows icon cache (so the old logo doesn't show)
 ie4uinit.exe -ClearIconCache >nul 2>&1
 ie4uinit.exe -show >nul 2>&1
 echo.
@@ -38,7 +38,7 @@ echo Done / Hazir: "PC Remote.exe" is in this folder.
 pause
 exit /b 0
 
-:hata
+:failed
 echo.
 echo Something went wrong / bir hata oldu. See the messages above.
 pause
