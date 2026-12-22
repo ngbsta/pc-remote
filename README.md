@@ -12,6 +12,7 @@ Nothing to install on the phone. It runs in Safari or from your home screen.</p>
 &nbsp;
 <img src="docs/phone-screen.png" height="400" alt="Screen tab">
 </p>
+<p align="center"><img src="docs/phone-screen-landscape.png" width="640" alt="Screen tab in landscape"></p>
 <p align="center"><img src="docs/pc-window.png" height="420" alt="PC window"></p>
 
 ## Features
