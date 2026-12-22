@@ -64,7 +64,7 @@ DATA_DIR = _data_dir()
 KEY_FILE = os.path.join(DATA_DIR, "pc_remote_key.txt")
 NOINSTALL_FILE = os.path.join(DATA_DIR, "pc_remote_no_screen.txt")
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-APP_VERSION = "1.6"
+APP_VERSION = "1.7"
 IS_WIN = os.name == "nt"
 MAX_INFLIGHT = 2          # telefona ayni anda giden en fazla kare (gecikme birikmesin)
 
@@ -321,7 +321,19 @@ if IS_WIN:
                 items.append(_m(0x1000, data=dx))
             _send(items)
 
+        def replace(self, n, s):
+            """Son n karakteri sil, s yaz. Hepsi tek SendInput'ta: araya baska girdi giremez.
+            Once bir 'x' yazilir: adres cubugu gibi yerlerin secili ekledigi tamamlama metnini
+            o ezer; yoksa ilk Backspace harfi degil o metni silerdi."""
+            items = self._chars("x")
+            for _ in range(n + 1):
+                items += [_k(0x08, False), _k(0x08, True)]
+            _send(items + self._chars(s))
+
         def text(self, s):
+            _send(self._chars(s))
+
+        def _chars(self, s):
             items = []
             for ch in s:
                 if ch in "\r\n":
@@ -332,7 +344,7 @@ if IS_WIN:
                     b = ch.encode("utf-16-le")
                     for unit in struct.unpack("<%dH" % (len(b) // 2), b):
                         items += [_u(unit, False), _u(unit, True)]
-            _send(items)
+            return items
 
         def key(self, mods, name):
             mods = [m for m in mods.split("+") if m in MODS]
@@ -1086,6 +1098,9 @@ def handle(msg, conn):
                 (conn.held.add if down else conn.held.discard)(b)
         elif c == "t":
             INJ.text(msg[2:])
+        elif c == "R":
+            _, n, s = msg.split(",", 2)
+            INJ.replace(_clamp(int(n), 0, 500), s)
         elif c == "k":
             _, mods, name = msg.split(",", 2)
             INJ.key(mods, name)
@@ -2263,6 +2278,26 @@ textarea{width:100%;min-height:76px;resize:none;border:0;border-radius:14px;back
 .pbtn svg{width:18px;height:18px}
 .foot{font-size:12px;color:var(--tx2);margin:14px 4px 0;line-height:1.5}
 #txt{position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;border:0;padding:0;font-size:16px;caret-color:transparent}
+/* yazma cubugu: klavye acikken gorunur; duzeltilen metin ve ac/kapa dugmesi */
+#tbar{display:none;grid-area:video;align-items:center;gap:8px;height:40px;min-width:0}
+#app.typing #tbar{display:flex}
+#tw{position:relative;flex:1;min-width:0;height:40px;border-radius:12px;background:var(--s2);border:1px solid var(--line);overflow:hidden}
+#txc{width:100%;height:100%;border:0;border-radius:0;background:none;color:var(--tx);font:16px/1.25 -apple-system,system-ui,sans-serif;
+  padding:0 10px 0 6px;margin:0;outline:none;-webkit-appearance:none;appearance:none}
+#tw span{position:absolute;left:14px;right:8px;top:0;line-height:38px;font-size:13px;color:var(--tx2);pointer-events:none;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#tph1.has,#app.corr #tph0,#app:not(.corr) #tph1,#app:not(.corr) #txc{display:none}
+#acb{flex:none;height:40px;padding:0 12px;border-radius:12px;background:var(--s2);border:1px solid var(--line);color:var(--tx2);
+  font-size:13px;font-weight:600;display:flex;align-items:center;gap:7px}
+#acb::before{content:'';width:8px;height:8px;border-radius:50%;background:var(--tx2);opacity:.6}
+#app.corr #acb{color:var(--tx)}
+#app.corr #acb::before{background:var(--ok);opacity:1}
+#app.land:not(.screen) #tbar{grid-area:pad;align-self:start;margin:8px;z-index:4}
+#app.screen #tbar{position:absolute;z-index:7}
+#app.screen.port #tbar{left:10px;right:10px;top:calc(env(safe-area-inset-top) + 8px)}
+#app.screen.port.typing #vbox{top:calc(env(safe-area-inset-top) + 56px)}
+#app.screen.land #tbar{left:50%;top:6px;width:min(400px,58%);transform:translateX(-50%);opacity:.93}
+#app.typing #rot{display:none!important}
 #hapl{position:fixed;left:-200px;top:0;opacity:0;pointer-events:none}
 #inst{position:absolute;left:10px;right:10px;bottom:calc(env(safe-area-inset-bottom) + 10px);z-index:19;display:flex;gap:12px;
   align-items:center;padding:14px;border-radius:18px;background:rgba(30,30,36,.96);border:1px solid var(--line);
@@ -2284,6 +2319,14 @@ textarea{width:100%;min-height:76px;resize:none;border:0;border-radius:14px;back
     </div>
     <button class="ib" id="gear" aria-label="Ayarlar"><i data-ic="set"></i></button>
   </header>
+
+  <div id="tbar">
+    <div id="tw">
+      <input id="txc" type="text" autocomplete="off" autocorrect="on" autocapitalize="off" spellcheck="true" enterkeyhint="enter">
+      <span id="tph1" data-t>Yaz, PC'ye gider</span><span id="tph0" data-t>Düzeltme kapalı: harfler aynen gider</span>
+    </div>
+    <button id="acb" aria-label="Otomatik düzeltme"><span data-t>Düzeltme</span></button>
+  </div>
 
   <div id="vbox">
     <canvas id="cv"></canvas>
@@ -2454,14 +2497,15 @@ textarea{width:100%;min-height:76px;resize:none;border:0;border-radius:14px;back
 'use strict';
 const $ = id => document.getElementById(id), $$ = s => document.querySelectorAll(s);
 const KEY = new URLSearchParams(location.search).get('k') || '';
-const S = { sens: 1.8, scroll: 4, natural: true, inertia: true, haptic: true, quality: 1, vstyle: 'direct', mode: 'pad', mon: 0, vhint: 0 };
+const S = { sens: 1.8, scroll: 4, natural: true, inertia: true, haptic: true, quality: 1, vstyle: 'direct', mode: 'pad', mon: 0, vhint: 0, corr: true };
 try { Object.assign(S, JSON.parse(localStorage.getItem('pcr2') || '{}')); } catch (e) {}
 const save = () => { try { localStorage.setItem('pcr2', JSON.stringify(S)); } catch (e) {} };
 const QUALITY = [[1280, 55, 60], [1600, 70, 60], [2560, 82, 45]];
 const opt = { passive: false }, TAP = 8;
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const now = () => performance.now();
-const app = $('app'), txt = $('txt');
+const app = $('app'), txt = $('txt'), txc = $('txc');
+const kbActive = () => document.activeElement === txt || document.activeElement === txc;
 if (S.lang !== 'tr' && S.lang !== 'en') S.lang = /^tr/i.test(navigator.language || '') ? 'tr' : 'en';
 /* ---------- dil / language ---------- */
 const EN = {
@@ -2479,6 +2523,7 @@ const EN = {
   'İmleç hızı': 'Pointer speed', 'Kaydırma hızı': 'Scroll speed', 'Doğal kaydırma (telefondaki gibi)': 'Natural scrolling (like a phone)',
   'Kaydırma kayarak dursun': 'Scroll momentum', 'Titreşim': 'Haptics', 'Ekran': 'Screen',
   'Buraya yaz (otomatik düzeltme açık), sonra Gönder': 'Type here (autocorrect on), then Send',
+  "Yaz, PC'ye gider": 'Type, it goes to the PC', 'Düzeltme kapalı: harfler aynen gider': 'Autocorrect off: sent as typed', 'Düzeltme': 'Autocorrect',
   'bağlantı yok': 'disconnected', 'yok': 'off', "PC'ye yeniden bağlanılıyor…": 'Reconnecting to PC…',
   'Görüntü bekleniyor…': 'Waiting for picture…', ' (ana)': ' (main)', 'Monitör ': 'Monitor ', ' · Yakalama: ': ' · Capture: '
 };
@@ -2536,12 +2581,14 @@ $$('[data-ic]').forEach(el => icon(el, el.dataset.ic));
 
 /* ---------- titresim (iOS 18+: gizli switch hilesi) ---------- */
 const hapl = $('hapl');
-function haptic() { if (!S.haptic || document.activeElement === txt || document.activeElement === $('ta')) return; try { hapl.click(); } catch (e) {} }
+function haptic() { if (!S.haptic || kbActive() || document.activeElement === $('ta')) return; try { hapl.click(); } catch (e) {} }
 
 /* ---------- baglanti ---------- */
 let ws = null, retry = 0, lastSeen = 0, rtt = 0, fps = 0, fcount = 0, online = false;
 let INFO = { ok: true, mons: [], mon: 0, be: '' };
-const send = m => { if (ws && ws.readyState === 1) ws.send(m); };
+const raw = m => { if (ws && ws.readyState === 1) ws.send(m); };
+// tik, dokunma ve tuslar PC'deki yazma yerini degistirebilir: duzeltme takibini sifirla ki yanlis yer silinmesin
+const send = m => { if (/^[cbTkt],/.test(m)) { flushEnter(); resetC(); } raw(m); };
 function pill() {
   $('dot').className = online ? 'on' : '';
   $('ptx').textContent = !online ? t('bağlantı yok') : (S.mode === 'screen' ? fps + ' fps · ' + rtt + ' ms' : rtt + ' ms');
@@ -2554,7 +2601,7 @@ function connect() {
   s.binaryType = 'arraybuffer';
   ws = s;
   s.onopen = () => {
-    online = true; lastSeen = now(); pill();
+    online = true; lastSeen = now(); pill(); resetC();
     if (S.mode === 'screen' && (cur || bg)) hideMsg();
     send('p,' + now().toFixed(1));
     if (S.mode === 'screen') startStream();
@@ -3074,7 +3121,10 @@ function hold(el, down, up, repeat) {
   el.addEventListener('touchend', stop, opt);
   el.addEventListener('touchcancel', stop, opt);
 }
-$$('#keys [data-k], #skeys [data-k]').forEach(b => hold(b, () => send('k,' + takeMods() + ',' + b.dataset.k), null, b.hasAttribute('data-r')));
+$$('#keys [data-k], #skeys [data-k]').forEach(b => hold(b, () => {
+  if (b.dataset.k === 'back' && !mods.size && dropLast()) raw('k,,back');
+  else send('k,' + takeMods() + ',' + b.dataset.k);
+}, null, b.hasAttribute('data-r')));
 hold($('lb'), () => send('b,l,1'), () => send('b,l,0'));
 hold($('rb'), () => send('b,r,1'), () => send('b,r,0'));
 
@@ -3101,10 +3151,93 @@ txt.addEventListener('input', e => { if (!composing && !e.isComposing) onText();
 txt.addEventListener('keydown', e => {
   if (e.key === 'Enter' || e.keyCode === 13) { e.preventDefault(); send('k,' + takeMods() + ',enter'); }
 });
+
+/* ---------- otomatik duzeltmeli yazma ----------
+   iPhone duzeltebilsin diye metin alanda kalir. Her degisiklikte eski metinle ortak bas kisim bulunur,
+   PC'de gerisi silinip yenisi yazilir (PC imleci hep metnin sonundadir). */
+const ZW = '\u200B'.repeat(8), FILL = ZW + ' ';   // dolgu: bosken Backspace yakalansin; bosluk kelime siniri olsun
+let bodyC = '', compC = false, entT = 0;
+const segm = window.Intl && Intl.Segmenter ? new Intl.Segmenter() : null;
+const units = s => segm ? Array.from(segm.segment(s), x => x.segment) : Array.from(s);
+const clean = s => s.replace(/[\u200B\uFFFC]/g, '').replace(/\u00A0/g, ' ').replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"').normalize('NFC');
+function setC(b) {
+  bodyC = b;
+  if (txc.value !== FILL + b) { txc.value = FILL + b; try { txc.setSelectionRange(txc.value.length, txc.value.length); } catch (e) {} }
+  $('tph1').classList.toggle('has', !!b);
+}
+function resetC() { if (bodyC || txc.value !== FILL) setC(''); }
+function dropLast() { if (!bodyC) return false; setC(units(bodyC).slice(0, -1).join('')); return true; }
+function flushEnter() { if (!entT) return; clearTimeout(entT); entT = 0; raw('k,,enter'); resetC(); }
+function onC() {
+  if (!online) { resetC(); return; }              // baglanti yokken yazilan PC'ye gitmedi: takip etme
+  const v = txc.value, old = bodyC;
+  let lost = 0, body;
+  if (v.startsWith(FILL)) body = clean(v.slice(FILL.length));
+  else if (old) body = clean(v).replace(/^ /, '');   // tumunu sec + sil/yaz
+  else if (v === ZW + '. ') body = ' ';              // iOS cift bosluk -> nokta, dolgudaki bosluk yuzunden
+  else {
+    let p = 0; while (p < FILL.length && v[p] === FILL[p]) p++;
+    lost = Math.min(8, FILL.length - p); body = clean(v.slice(p));
+  }
+  const a = units(old), b = units(body);
+  let p = 0; while (p < a.length && p < b.length && a[p] === b[p]) p++;
+  const back = lost || a.length - p, add = b.slice(p).join('');
+  if (!back && !add) { if (body !== old || !v.startsWith(FILL)) setC(body); return; }
+  if (entT && !back) {                              // Enter'dan sonra gelen yeni harf: once Enter
+    flushEnter(); raw('t,' + add); setC(add); return;
+  }
+  if (mods.size) {
+    if (back) raw('k,' + takeMods() + ',back');
+    else for (const ch of add) raw('k,' + takeMods() + ',' + ch);
+    setC(''); return;
+  }
+  if (back && add) raw('R,' + back + ',' + add);
+  else if (add) raw('t,' + add);
+  else for (let i = 0; i < back; i++) raw('k,,back');
+  if (entT) { flushEnter(); return; }               // Enter'la birlikte gelen duzeltme uygulandi
+  bodyC = body; $('tph1').classList.toggle('has', !!body);
+  if (!v.startsWith(FILL)) setC(body);
+  else if (body.length > 400 && body.endsWith(' ')) setC(body.slice(body.indexOf(' ', body.length - 120) + 1));
+}
+txc.addEventListener('compositionstart', () => { compC = true; });
+txc.addEventListener('compositionend', () => { compC = false; onC(); });
+txc.addEventListener('input', e => { if (!compC && !e.isComposing) onC(); });
+txc.addEventListener('keydown', e => {
+  if (e.key !== 'Enter' && e.keyCode !== 13) return;
+  if (compC || e.isComposing) return;
+  e.preventDefault();
+  if (mods.size) { send('k,' + takeMods() + ',enter'); return; }
+  flushEnter();
+  entT = setTimeout(flushEnter, 40);                // iOS son kelimeyi Enter'la duzeltirse o once gitsin
+});
 const kbBtns = [$('kb'), document.querySelector('#ltb [data-act=kb]'), $('skb')];
-txt.addEventListener('focus', () => { resetTxt(); kbBtns.forEach(b => b.classList.add('on')); });
-txt.addEventListener('blur', () => kbBtns.forEach(b => b.classList.remove('on')));
-function toggleKb() { if (document.activeElement === txt) txt.blur(); else { closeSheets(); resetTxt(); txt.focus(); } }
+let swapping = false;
+[txt, txc].forEach(el => {
+  el.addEventListener('focus', () => {
+    composing = compC = false;
+    if (el === txt) resetTxt(); else setC('');
+    app.classList.add('typing'); kbBtns.forEach(b => b.classList.add('on'));
+  });
+  el.addEventListener('blur', () => {
+    if (swapping) return;
+    app.classList.remove('typing'); kbBtns.forEach(b => b.classList.remove('on'));
+  });
+});
+function openKb() {   // alan odaklanmadan once gorunur olmali: iOS gorunmeyen alanda duzeltme yapmayabilir
+  app.classList.toggle('corr', S.corr); app.classList.add('typing');
+  if (S.corr) { setC(''); txc.focus({ preventScroll: true }); } else { resetTxt(); txt.focus({ preventScroll: true }); }
+}
+function toggleKb() { if (kbActive()) document.activeElement.blur(); else { closeSheets(); openKb(); } }
+function toggleCorr() {
+  S.corr = !S.corr; save();
+  swapping = true; app.classList.add('corr'); (S.corr ? txc : txt).focus({ preventScroll: true }); swapping = false;
+  app.classList.toggle('corr', S.corr);
+}
+let lastAcb = 0;
+$('acb').addEventListener('touchstart', e => e.preventDefault(), opt);
+$('acb').addEventListener('touchend', e => { e.preventDefault(); lastAcb = Date.now(); toggleCorr(); }, opt);
+$('acb').addEventListener('mousedown', e => e.preventDefault());
+$('acb').addEventListener('click', () => { if (Date.now() - lastAcb > 700) toggleCorr(); });
 kbBtns.forEach(b => {
   b.addEventListener('touchend', e => { e.preventDefault(); lastKbTouch = Date.now(); toggleKb(); }, opt);
   b.addEventListener('click', () => { if (Date.now() - lastKbTouch > 700) toggleKb(); });
@@ -3112,7 +3245,7 @@ kbBtns.forEach(b => {
 
 /* ---------- alt sayfalar ---------- */
 const scrim = $('scrim');
-function openSheet(id) { closeSheets(); if (document.activeElement === txt) txt.blur(); $(id).classList.add('open'); scrim.classList.add('on'); }
+function openSheet(id) { closeSheets(); if (kbActive()) document.activeElement.blur(); $(id).classList.add('open'); scrim.classList.add('on'); }
 function closeSheets() { $$('.sheet.open').forEach(s => s.classList.remove('open')); scrim.classList.remove('on'); }
 scrim.addEventListener('click', closeSheets);
 $$('[data-close]').forEach(b => b.addEventListener('click', closeSheets));

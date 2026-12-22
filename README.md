@@ -15,6 +15,7 @@ No app to install on the phone — it runs in Safari / from your home screen.</p
 
 - **Touchpad** – move, tap to click, hold for right‑click, hold + slide to drag, two‑finger scroll with momentum, two‑finger tap for right‑click.
 - **Keyboard** – the iPhone keyboard types straight into the PC (Turkish characters included), plus Esc / Tab / Win / Ctrl / Alt / Shift / arrows / media keys.
+- **Autocorrect** – uses the iPhone keyboard's own corrections, suggestions, swipe typing and dictation; fixes are applied on the PC as you type. Turn it off with one tap for passwords and addresses.
 - **Live screen mode** – full‑screen live view of the PC in portrait or landscape.
   - Fingers are sent as **real Windows touch input** (native scrolling, press‑and‑hold right‑click, window dragging).
   - Pinch to zoom: the PC then streams just that region at full resolution, so small text stays sharp.
