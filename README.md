@@ -2,53 +2,63 @@
 
 <h1 align="center">PC Remote</h1>
 
-<p align="center">Turn your iPhone into a touchpad, keyboard and <b>live touchscreen</b> for your Windows PC over Wi‑Fi.<br>
-No app to install on the phone — it runs in Safari / from your home screen.</p>
+<p align="center">Turn your iPhone into a touchpad, keyboard, player remote and <b>live touchscreen</b> for your Windows PC over Wi‑Fi.<br>
+Nothing to install on the phone. It runs in Safari or from your home screen.</p>
 
 <p align="center">
-<img src="docs/pc-window.png" height="420" alt="PC window">
-&nbsp;&nbsp;
-<img src="docs/phone-touchpad.png" height="420" alt="Phone touchpad">
+<img src="docs/phone-touchpad.png" height="400" alt="Touchpad tab">
+&nbsp;
+<img src="docs/phone-player.png" height="400" alt="Player tab">
+&nbsp;
+<img src="docs/phone-screen.png" height="400" alt="Screen tab">
 </p>
+<p align="center"><img src="docs/pc-window.png" height="420" alt="PC window"></p>
 
 ## Features
 
-- **Touchpad** – move, tap to click, hold for right‑click, hold + slide to drag, two‑finger scroll with momentum, two‑finger tap for right‑click.
-- **Keyboard** – the iPhone keyboard types straight into the PC (Turkish characters included), plus Esc / Tab / Win / Ctrl / Alt / Shift / arrows / media keys.
-- **Autocorrect** – uses the iPhone keyboard's own corrections, suggestions, swipe typing and dictation; fixes are applied on the PC as you type. Turn it off with one tap for passwords and addresses.
-- **Live screen mode** – full‑screen live view of the PC in portrait or landscape.
-  - Fingers are sent as **real Windows touch input** (native scrolling, press‑and‑hold right‑click, window dragging).
-  - Pinch to zoom: the PC then streams just that region at full resolution, so small text stays sharp.
-  - Fast capture via DXGI Desktop Duplication (`dxcam`), JPEG stream with flow control so latency never piles up.
-  - Mirrors the Windows cursor (visibility and shape).
-- **Shortcuts sheet** – copy/paste, Alt+Tab, Win+D, Task Manager, browser and media keys, F1–F12, and a "send text" box with autocorrect.
-- **Desktop app** – QR code to connect, connection status, event log, tray icon, start with Windows.
-- **Turkish / English** on both the PC and the phone.
-- Private: works only on your local network and every link carries a random key.
+**Touchpad**
+- Slide to move, tap to click, hold for right‑click, hold then slide to drag, two fingers to scroll with momentum, two‑finger tap for right‑click.
+- Volume, play / pause and Esc sit next to your thumb. Tab, Win, Ctrl, Alt, Shift, arrows and Enter are above the pad.
+- Typing uses the iPhone keyboard with its own autocorrect, suggestions, swipe typing and dictation. Corrections are applied on the PC as you type. Turn autocorrect off with one tap for passwords and addresses.
+
+**Player**
+- Shows what Windows reports as playing (Spotify, browser video and more): cover, title, seek bar with end time, ±10 seconds, previous / next.
+- PC volume and output device, a source picker when several apps play, and shuffle, repeat and speed when the app supports them.
+- Full screen and subtitle keys (F and C) go to the active window.
+
+**Screen**
+- Full‑screen live view of the PC in portrait or landscape.
+- Fingers are sent as real Windows touch input, or the screen can work like a touchpad.
+- Pinch to zoom: the PC then streams only that region at full resolution, so small text stays sharp.
+
+**Everything else**
+- Shortcuts for editing, windows, the browser, media and F1–F12, plus a box for sending longer text.
+- PC window with a QR code, connection status and event log. It lives in the system tray and can start with Windows.
+- When the network supports it, the phone switches from the IP to `http://<pc-name>.local`, so the home‑screen shortcut survives IP changes.
+- Turkish and English on both sides.
+- Works only on your local network, and every link carries a random key.
 
 ## Quick start
 
-1. Install [Python 3.10+](https://www.python.org/downloads/) (tick *Add python.exe to PATH*).
-2. Run `python pc_remote.py` – or double‑click **`build_exe.bat`** once to get a standalone `PC Remote.exe`.
-3. Scan the QR code with the iPhone camera, open the link, then **Share → Add to Home Screen** for a full‑screen app.
+1. Install [Python 3.10+](https://www.python.org/downloads/) and tick *Add python.exe to PATH*.
+2. Double‑click **`build_exe.bat`** once to get a standalone `PC Remote.exe`, or run `python pc_remote.py`.
+3. Scan the QR code with the iPhone camera, open the link in Safari, then **Share → Add to Home Screen**.
 
-Touchpad and keyboard work with plain Python. Live screen needs `dxcam` and `opencv-python`
-(the window offers to install them; `build_exe.bat` bundles them into the exe).
+Touchpad and keyboard work with plain Python. The Screen tab needs `dxcam` and `opencv-python`, and the Player tab needs the `winrt-*` packages.
+`build_exe.bat` puts them all into the exe; when you run the script directly, the window offers to install them.
 
 `python pc_remote.py --console` runs without the window, `--debug` logs every touch and click.
-
-Settings and the connection key are stored in `%APPDATA%\PC Remote` (not next to the exe).
-
+Settings and the connection key are stored in `%APPDATA%\PC Remote`.
 If Windows keeps showing an old icon after rebuilding, run **`fix_icon.bat`** next to the exe.
 
 ---
 
 ## Türkçe
 
-iPhone'u aynı Wi‑Fi üzerinden Windows PC için touchpad, klavye ve **canlı dokunmatik ekran** yapar. Telefona uygulama kurulmaz.
+iPhone'u aynı Wi‑Fi üzerinden Windows PC için touchpad, klavye, oynatıcı kumandası ve **canlı dokunmatik ekran** yapar. Telefona uygulama kurulmaz.
 
 1. Python'u kur (python.org, *Add python.exe to PATH* işaretli).
-2. `python pc_remote.py` çalıştır ya da bir kere **`build_exe.bat`**'a çift tıklayıp `PC Remote.exe` oluştur.
-3. iPhone kamerasıyla QR'ı okut, linki aç, sonra **Share → Add to Home Screen**.
+2. **`build_exe.bat`**'a bir kez çift tıkla, `PC Remote.exe` oluşur. İstersen doğrudan `python pc_remote.py` de çalışır.
+3. iPhone kamerasıyla QR'ı okut, linki Safari'de aç, sonra **Paylaş → Add to Home Screen**.
 
-Dil PC penceresinde (TR · EN) ve telefonda Ayarlar'dan değiştirilir.
+Dil, PC penceresinin altından ve telefonda Ayarlar'dan değişir.

@@ -7,6 +7,7 @@ Calistir:   python pc_remote.py          (baska port icin: python pc_remote.py 9
 Touchpad/klavye icin ek paket gerekmez. Canli ekran icin ilk acilista
 dxcam + opencv-python kurmayi teklif eder (Enter = kur).
 """
+import asyncio
 import base64
 import hashlib
 import http.server
@@ -64,7 +65,7 @@ DATA_DIR = _data_dir()
 KEY_FILE = os.path.join(DATA_DIR, "pc_remote_key.txt")
 NOINSTALL_FILE = os.path.join(DATA_DIR, "pc_remote_no_screen.txt")
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-APP_VERSION = "1.7"
+APP_VERSION = "2.0"
 IS_WIN = os.name == "nt"
 MAX_INFLIGHT = 2          # telefona ayni anda giden en fazla kare (gecikme birikmesin)
 
@@ -104,13 +105,14 @@ def _default_lang():
 SETTINGS = _load_settings()
 LANG = SETTINGS.get("lang") if SETTINGS.get("lang") in ("tr", "en") else _default_lang()
 EN_PC = {
-    "telefondan touchpad, klavye ve ekran": "touchpad, keyboard & screen from your phone",
     "Bağlı": "Connected", "Bağlı değil": "Not connected", "iPhone kamerasıyla okut": "Scan with your iPhone camera",
-    "sonra Share → Add to Home Screen": "then Share → Add to Home Screen", "Kopyala": "Copy", "Kopyalandı": "Copied",
-    "Telefon": "Phone", "Canlı ekran": "Live screen", "Dokunmatik": "Touch",
-    "kapalı — paketler kurulu değil": "off — packages not installed", "hazır (test)": "ready (test)",
-    "hazır (DXGI, hızlı)": "ready (DXGI, fast)", "hazır (GDI)": "ready (GDI)", "kuruluyor…": "installing…",
-    "hazır": "ready", "fare ile taklit": "mouse emulation", "Kur": "Install", "Olaylar": "Events", "ayrıntılı": "detailed",
+    "Linki Safari'de aç": "Open the link in Safari", "Paylaş → Add to Home Screen": "Share → Add to Home Screen", "Kopyala": "Copy", "Kopyalandı": "Copied",
+    "Telefon": "Phone", "Ekran": "Screen", "Oynatıcı": "Player", "Dokunmatik": "Touch",
+    "paketler kurulu değil": "packages not installed", "hazır (yavaş yakalama)": "ready (slow capture)", "kuruluyor…": "installing…",
+    "Windows bilgi vermedi": "no info from Windows",
+    "! Ses düzeyi okunamadı:": "! Couldn't read the volume:",
+    "! Şu an çalan bilgisi okunamadı:": "! Couldn't read what's playing:",
+    "hazır": "ready", "fare gibi çalışır": "works as a mouse", "Kur": "Install", "Olaylar": "Events", "ayrıntılı": "detailed",
     "Windows açılınca başlat": "Start with Windows", "Çıkış": "Quit",
     "Çarpıya basınca saat yanındaki tepside çalışmaya devam eder.": "Closing the window keeps it running in the system tray.",
     "Aç": "Open", "Linki kopyala": "Copy link", "bağlı: ": "connected: ", "bağlı değil": "not connected",
@@ -924,6 +926,16 @@ def encode(frame, region, maxw, quality):
 # --------------------------------------------------------------------------
 #  Baglanti durumu
 # --------------------------------------------------------------------------
+CONNS = set()                                    # bagli telefonlar
+INST = secrets.token_hex(8)                      # bu calismanin kimligi: telefon kalici adresin bu PC oldugunu dogrular
+
+
+def local_host():
+    """Kalici adres: IP degisse de ayni kalir (mDNS: PCADI.local)."""
+    n = socket.gethostname().split(".")[0].lower()
+    return n + ".local" if re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", n) else ""
+
+
 class Conn:
     def __init__(self, handler):
         self.h = handler
@@ -976,7 +988,7 @@ class Conn:
         mons = get_monitors()
         idx = next((i for i, m in enumerate(mons) if mon_key(m) == mon_key(self.mon)), 0)
         d = {"ok": cv2 is not None, "why": SCREEN_WHY, "be": backend, "mon": idx,
-             "touch": bool(TOUCH and TOUCH.ok),
+             "touch": bool(TOUCH and TOUCH.ok), "mw": MEDIA.why, "id": INST, "host": local_host(),
              "mons": [{"w": m["w"], "h": m["h"], "p": m["primary"]} for m in mons]}
         return ("i," + json.dumps(d, separators=(",", ":"))).encode()
 
@@ -1104,6 +1116,10 @@ def handle(msg, conn):
         elif c == "k":
             _, mods, name = msg.split(",", 2)
             INJ.key(mods, name)
+        elif c == "P":
+            MEDIA.command(msg[2:])
+        elif c == "V":
+            VOLUME.command(msg[2:])
         elif c == "p":
             return msg.encode()
         elif c == "s":
@@ -1171,12 +1187,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def _reply(self, code, body, ctype="text/html; charset=utf-8"):
+    def _reply(self, code, body, ctype="text/html; charset=utf-8", extra=()):
         body = body.encode("utf-8") if isinstance(body, str) else body
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for h, v in extra:
+            self.send_header(h, v)
         self.end_headers()
         self.wfile.write(body)
 
@@ -1197,13 +1215,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif u.path == "/_quit":
                 UI_Q.put("quit")
             return self._reply(200, APP_VERSION, "text/plain")
+        if u.path == "/_id":                             # telefon: PCADI.local gercekten bu program mi?
+            return self._reply(200, INST, "text/plain", (("Access-Control-Allow-Origin", "*"),))
+        if u.path == "/art":
+            a = MEDIA.art.get(parse_qs(u.query).get("v", [""])[0]) if ok else None
+            return self._reply(200, a[1], a[0]) if a else self._reply(404, "not found", "text/plain")
         if u.path in ("/icon.png", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"):
             return self._reply(200, ICON_PNG, "image/png")
         if u.path == "/manifest.webmanifest":
             if not ok:
                 return self._reply(403, "forbidden", "text/plain")
             man = {"name": "PC Remote", "short_name": "PC Remote", "start_url": "/?k=" + KEY, "scope": "/",
-                   "display": "standalone", "background_color": "#0a0a0c", "theme_color": "#0a0a0c",
+                   "display": "standalone", "background_color": "#171a18", "theme_color": "#171a18",
                    "icons": [{"src": "/icon.png?v=" + APP_VERSION, "sizes": "180x180", "type": "image/png"}]}
             return self._reply(200, json.dumps(man), "application/manifest+json")
         if u.path in ("/", "/index.html"):
@@ -1237,6 +1260,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         log(T_("+ Telefon bağlandı:"), peer)
         conn = Conn(self)
         conn.send(conn.info())
+        CONNS.add(conn)
+        conn.send(MEDIA.message())
+        if VOLUME.state:
+            conn.send(VOLUME.message())
         buf, rf = b"", self.rfile
         try:
             while conn.alive:
@@ -1274,6 +1301,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (OSError, ValueError, struct.error):
             pass
         finally:
+            CONNS.discard(conn)
             conn.close()
             if TOUCH is not None:
                 TOUCH.release(id(conn))
@@ -1309,6 +1337,422 @@ def lan_ips():
     return ips or ["127.0.0.1"]
 
 
+
+
+# --------------------------------------------------------------------------
+#  Su an calan: Windows'un medya oturumlarini (SMTC) telefona aktarir
+#  Opsiyonel paketler: winrt-Windows.Media.Control vb. Yoksa sadece bu kart kapali olur.
+# --------------------------------------------------------------------------
+MEDIA_PKGS = ["winrt-runtime", "winrt-Windows.Media.Control", "winrt-Windows.Media", "winrt-Windows.Foundation",
+              "winrt-Windows.Foundation.Collections", "winrt-Windows.Storage.Streams"]
+MEDIA_APPS = (("spotify", "Spotify"), ("chrome", "Chrome"), ("msedge", "Edge"), ("308046b0af4a39cb", "Firefox"),
+              ("firefox", "Firefox"), ("opera", "Opera"), ("brave", "Brave"), ("vlc", "VLC"), ("netflix", "Netflix"),
+              ("zunevideo", "Media Player"), ("zunemusic", "Media Player"))
+
+
+def _img_type(b):
+    if b[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if b[:2] == b"\xff\xd8":
+        return "image/jpeg"
+    if b[:4] == b"RIFF" and b[8:12] == b"WEBP":
+        return "image/webp"
+    if b[:3] == b"GIF":
+        return "image/gif"
+    return "image/bmp" if b[:2] == b"BM" else None
+
+
+class Media:
+    def __init__(self):
+        self.ok, self.why = False, "off"        # why: off | pkg | err
+        self.state, self.sent, self.sent_at = None, None, 0.0
+        self.art = {}                           # kimlik -> (tur, veri), son birkac kapak
+        self.session, self.start_ms, self.sources = None, 0, []
+        self.key, self.polls, self.art_id = None, 0, ""
+        self.fast_until = 0.0
+        self.loop = self.q = None
+        self.err = ""
+        self.pin = None                         # telefonda secilen kaynak (program kimligi)
+
+    def start(self):
+        if self.loop is not None:
+            return
+        try:
+            import winrt.windows.foundation             # noqa: F401  (donen turler bunlari ister)
+            import winrt.windows.foundation.collections  # noqa: F401
+            import winrt.windows.media as wmedia
+            import winrt.windows.media.control as control
+            import winrt.windows.storage.streams as streams
+        except Exception as e:
+            self.why, self.err = "pkg", str(e)
+            return
+        self.control, self.streams, self.media = control, streams, wmedia
+        self.loop = asyncio.new_event_loop()
+        threading.Thread(target=self._thread, daemon=True).start()
+
+    def _thread(self):
+        try:
+            from winrt.runtime import ApartmentType, init_apartment
+            init_apartment(ApartmentType.MULTI_THREADED)
+        except Exception:
+            pass                                        # gerekirse Windows kendisi hazirlar
+        asyncio.set_event_loop(self.loop)
+        self.loop.run_until_complete(self._main())
+
+    async def _main(self):
+        self.q = asyncio.Queue()
+        mgr, wait = None, 0.0
+        while True:
+            try:
+                cmd = await asyncio.wait_for(self.q.get(), max(0.05, wait))
+            except asyncio.TimeoutError:
+                cmd = None
+            try:
+                if mgr is None:
+                    M = self.control.GlobalSystemMediaTransportControlsSessionManager
+                    mgr = await self._to(M.request_async())
+                    self.ok, self.why = True, ""
+                if cmd:
+                    await self._command(cmd)
+                    self.fast_until = time.monotonic() + 2.0
+                    wait = 0.25
+                    continue
+                if CONNS:
+                    await self._poll(mgr)
+                    self.ok, self.why = True, ""
+                wait = 0.3 if time.monotonic() < self.fast_until else 1.0
+            except Exception as e:
+                txt = "%s: %s" % (type(e).__name__, e)
+                if txt != self.err:                     # ayni hatayi her saniye yazma
+                    self.err = txt
+                    log(T_("! Şu an çalan bilgisi okunamadı:"), txt)
+                self.ok, self.why, mgr, wait = False, "err", None, 5.0
+                self.session = None
+                self._publish(None)
+
+    @staticmethod
+    async def _to(op, sec=4):
+        async def run():
+            return await op
+        return await asyncio.wait_for(run(), sec)
+
+    def _pick(self, mgr):
+        P = self.control.GlobalSystemMediaTransportControlsSessionPlaybackStatus
+        cur = mgr.get_current_session()
+        found = {}                                      # program kimligi -> (oturum, bilgi, caliyor)
+        for s in ([cur] if cur is not None else []) + list(mgr.get_sessions()):
+            try:
+                info = s.get_playback_info()
+                st = info.playback_status
+                aid = (s.source_app_user_model_id or "").lower()
+            except Exception:                           # program o sirada kapanmis olabilir
+                continue
+            if st in (P.PLAYING, P.PAUSED, P.CHANGING, P.OPENED) and (aid not in found or (st == P.PLAYING and not found[aid][2])):
+                found[aid] = (s, info, st == P.PLAYING)
+        self.sources = [["%08x" % zlib.crc32(a.encode()), self._app(a), int(f[2])] for a, f in found.items()]
+        if not found:
+            return None, None, False
+        for a, f in found.items():
+            if self.pin == "%08x" % zlib.crc32(a.encode()):
+                return f
+        self.pin = None
+        return next((f for f in found.values() if f[2]), next(iter(found.values())))
+
+    @staticmethod
+    def _app(aid):
+        n = next((n for k, n in MEDIA_APPS if k in aid), "")
+        if not n:                                       # taninmayan program: "player.exe" -> "Player"
+            n = re.split(r"[\\\\/]", aid.split("!")[0])[-1].split("_")[0].replace(".exe", "").split(".")[-1][:24].title()
+        return n
+
+    async def _poll(self, mgr):
+        s, info, playing = self._pick(mgr)
+        self.session = s
+        if s is None:
+            return self._publish(None)
+        try:
+            pr = await self._to(s.try_get_media_properties_async())
+        except Exception:
+            pr = None
+        app_id = (s.source_app_user_model_id or "").lower()
+        app = self._app(app_id)
+        title = (pr.title if pr else "") or ""
+        artist = (pr.artist if pr else "") or ""
+        album = (pr.album_title if pr else "") or ""
+        if not title:
+            title, artist = app, ""
+        if not title:
+            return self._publish(None)
+        pos = dur = 0
+        rate = 1.0
+        try:
+            tl = s.get_timeline_properties()
+            t0 = tl.start_time.total_seconds()
+            self.start_ms = int(t0 * 1000)
+            dur = max(0.0, tl.end_time.total_seconds() - t0)
+            pos = tl.position.total_seconds() - t0
+            rate = float(info.playback_rate or 1.0)
+            if playing and tl.last_updated_time:
+                age = time.time() - tl.last_updated_time.timestamp()
+                if 0 < age < 12 * 3600:                 # programlar konumu seyrek bildirir: arayi hesapla
+                    pos += age * rate
+        except Exception:
+            pass
+        if dur > 48 * 3600:                             # canli yayin: anlamsiz uzunluk
+            dur = 0.0
+        pos = max(0.0, min(pos, dur) if dur else pos)
+        c = info.controls
+        sh, rp = info.is_shuffle_active, info.auto_repeat_mode
+        key = (app_id, title, artist)
+        if key != self.key:
+            self.key, self.polls, self.art_id = key, 0, ""
+        # kapak resmi basliktan sonra gelebilir: ilk saniyelerde birkac kez, sonra arada bir bak
+        if pr and (self.polls < 5 or self.polls % 15 == 0):
+            try:
+                await self._art(pr.thumbnail)
+            except Exception:
+                pass
+        self.polls += 1
+        self._publish({"t": title[:200], "a": artist[:200], "app": app, "st": int(playing), "pos": int(pos * 1000),
+                       "dur": int(dur * 1000), "rate": round(rate, 3), "sk": int(bool(c.is_playback_position_enabled and dur)),
+                       "nx": int(bool(c.is_next_enabled)), "pv": int(bool(c.is_previous_enabled)), "art": self.art_id,
+                       "al": album[:200], "id": "%08x" % zlib.crc32(app_id.encode()), "src": self.sources,
+                       "sh": int(bool(sh)) if c.is_shuffle_enabled else None,
+                       "rp": int(rp or 0) if c.is_repeat_enabled else None, "rs": int(bool(c.is_playback_rate_enabled))})
+
+    async def _art(self, ref):
+        if ref is None:
+            return
+        S = self.streams
+        st = await self._to(ref.open_read_async())
+        try:
+            n = int(st.size)
+            if not 0 < n <= 6 << 20:
+                return
+            buf = await self._to(st.read_async(S.Buffer(n), n, S.InputStreamOptions.READ_AHEAD))
+        finally:
+            try:
+                st.close()
+            except Exception:
+                pass
+        try:
+            data = bytes(memoryview(buf))[:buf.length]
+        except TypeError:                               # eski winrt surumleri
+            data = bytearray(buf.length)
+            S.DataReader.from_buffer(buf).read_bytes(data)
+            data = bytes(data)
+        typ = _img_type(data)
+        if not typ:
+            return
+        aid = "%08x%x" % (zlib.crc32(data), len(data))
+        if aid not in self.art:
+            while len(self.art) >= 4:
+                self.art.pop(next(iter(self.art)))
+            self.art[aid] = (typ, data)
+        self.art_id = aid
+
+    def _publish(self, st):
+        now = time.monotonic()
+        old = self.sent
+        same = (st is None) == (old is None)
+        if same and st is not None:
+            same = all(st[k] == old[k] for k in st if k != "pos")
+            if same:
+                exp = old["pos"] + ((now - self.sent_at) * 1000 * old["rate"] if old["st"] else 0)
+                if old["dur"]:
+                    exp = min(exp, old["dur"])
+                same = abs(exp - st["pos"]) < 1200 and now >= self.fast_until
+        self.state, self.state_at = st, now
+        if same:
+            return
+        self.sent, self.sent_at = st, now
+        m = self.message()
+        for c in list(CONNS):
+            c.send(m)
+
+    def message(self):
+        st = self.state
+        if st and st["st"]:                             # yeni baglanan telefona guncel konum
+            p = st["pos"] + int((time.monotonic() - self.state_at) * 1000 * st["rate"])
+            st = dict(st, pos=min(p, st["dur"]) if st["dur"] else p)
+        return ("M," + json.dumps(st, separators=(",", ":"), ensure_ascii=False)).encode()
+
+    def command(self, txt):
+        if self.loop is not None and self.q is not None:
+            self.loop.call_soon_threadsafe(self.q.put_nowait, txt)
+
+    async def _command(self, txt):
+        s = self.session
+        op, _, arg = txt.partition(",")
+        if op == "src":
+            self.pin = arg
+            return
+        if s is None:
+            if op in ("play", "next", "prev"):
+                INJ.key("", op)
+            return
+        done = True
+        if op == "play":
+            done = await self._to(s.try_toggle_play_pause_async())
+        elif op == "next":
+            done = await self._to(s.try_skip_next_async())
+        elif op == "prev":
+            done = await self._to(s.try_skip_previous_async())
+        elif op == "seek":
+            ms = _clamp(int(arg), 0, 48 * 3600 * 1000)
+            await self._to(s.try_change_playback_position_async((ms + self.start_ms) * 10000))   # 100 ns birimi
+        elif op == "shuffle":
+            await self._to(s.try_change_shuffle_active_async(arg == "1"))
+        elif op == "repeat":
+            m = self.media.MediaPlaybackAutoRepeatMode
+            await self._to(s.try_change_auto_repeat_mode_async((m.NONE, m.TRACK, m.LIST)[_clamp(int(arg), 0, 2)]))
+        elif op == "rate":
+            await self._to(s.try_change_playback_rate_async(_clamp(float(arg), 0.25, 4.0)))
+        if not done and op in ("play", "next", "prev"):
+            INJ.key("", op)                             # program kabul etmediyse medya tusunu dene
+
+
+MEDIA = Media()
+
+
+# --- ana ses: varsayilan cikisin duzeyi (Core Audio, ek paket istemez)
+if IS_WIN:
+    class _GUID(ctypes.Structure):
+        _fields_ = (("a", wt.DWORD), ("b", wt.WORD), ("c", wt.WORD), ("d", ctypes.c_ubyte * 8))
+
+        def __init__(self, s):
+            super().__init__()
+            ctypes.windll.ole32.CLSIDFromString(ctypes.c_wchar_p("{%s}" % s), ctypes.byref(self))
+
+    class _PKEY(ctypes.Structure):
+        _fields_ = (("fmtid", _GUID), ("pid", wt.DWORD))
+
+    class _PROPVARIANT(ctypes.Structure):
+        _fields_ = (("vt", wt.WORD), ("r1", wt.WORD), ("r2", wt.WORD), ("r3", wt.WORD), ("p", ctypes.c_void_p), ("p2", ctypes.c_void_p))
+
+    def _com(ptr, idx, *args):
+        """COM nesnesinin idx numarali yontemini cagirir; args: (tur, deger) ciftleri."""
+        vt = ctypes.cast(ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+        fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *[a[0] for a in args])(vt[idx])
+        hr = fn(ptr, *[a[1] for a in args])
+        if hr < 0:
+            raise OSError("COM %d: 0x%08X" % (idx, hr & 0xFFFFFFFF))
+
+    def _release(ptr):
+        if ptr:
+            vt = ctypes.cast(ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+            ctypes.WINFUNCTYPE(wt.ULONG, ctypes.c_void_p)(vt[2])(ptr)
+
+    def vol_thread_init():
+        ctypes.windll.ole32.CoInitializeEx(None, 0)
+
+    def vol_access(level=None, mute=None):
+        """(yuzde, sessiz, cihaz adi); level/mute verilirse once onu ayarlar."""
+        P = ctypes.c_void_p
+        PP = ctypes.POINTER(P)
+        ole = ctypes.windll.ole32
+        en, dev, ep, st = P(), P(), P(), P()
+        try:
+            hr = ole.CoCreateInstance(ctypes.byref(_GUID("BCDE0395-E52F-467C-8E3D-C4579291692E")), None, 23,
+                                      ctypes.byref(_GUID("A95664D2-9614-4F35-A746-DE8DB63617E6")), ctypes.byref(en))
+            if hr < 0:
+                raise OSError("MMDeviceEnumerator 0x%08X" % (hr & 0xFFFFFFFF))
+            _com(en, 4, (ctypes.c_int, 0), (ctypes.c_int, 1), (PP, ctypes.byref(dev)))      # eRender, eMultimedia
+            _com(dev, 3, (P, ctypes.addressof(VOL_IID)), (wt.DWORD, 23), (P, None), (PP, ctypes.byref(ep)))
+            if level is not None:
+                _com(ep, 7, (ctypes.c_float, level / 100.0), (P, None))
+            if mute is not None:
+                _com(ep, 14, (wt.BOOL, int(mute)), (P, None))
+            v, m = ctypes.c_float(), wt.BOOL()
+            _com(ep, 9, (ctypes.POINTER(ctypes.c_float), ctypes.byref(v)))
+            _com(ep, 15, (ctypes.POINTER(wt.BOOL), ctypes.byref(m)))
+            name = ""
+            try:
+                _com(dev, 4, (wt.DWORD, 0), (PP, ctypes.byref(st)))
+                key = _PKEY(_GUID("A45C254E-DF1C-4EFD-8020-67D146A850E0"), 14)              # FriendlyName
+                pv = _PROPVARIANT()
+                _com(st, 5, (P, ctypes.addressof(key)), (P, ctypes.addressof(pv)))
+                if pv.vt == 31 and pv.p:
+                    name = ctypes.wstring_at(pv.p)
+                ole.PropVariantClear(ctypes.byref(pv))
+            except OSError:
+                pass
+            return int(round(v.value * 100)), bool(m.value), name
+        finally:
+            for x in (st, ep, dev, en):
+                _release(x)
+
+    VOL_IID = _GUID("5CDF2C82-841E-4546-9722-0CF74078229A")
+else:
+    _fake_vol = [40, False]
+
+    def vol_thread_init():
+        pass
+
+    def vol_access(level=None, mute=None):
+        if level is not None:
+            _fake_vol[0] = level
+        if mute is not None:
+            _fake_vol[1] = mute
+        if level is not None or mute is not None:
+            print("[vol]", *_fake_vol, flush=True)
+        return _fake_vol[0], _fake_vol[1], "Samsung TV (NVIDIA High Definition Audio)"
+
+
+class Volume:
+    def __init__(self):
+        self.q, self.state, self.err, self.started = queue.Queue(), None, "", False
+
+    def start(self):
+        if not self.started:
+            self.started = True
+            threading.Thread(target=self._run, daemon=True).start()
+
+    def command(self, txt):
+        self.q.put(txt)
+
+    def _run(self):
+        vol_thread_init()
+        while True:
+            cmds = []
+            try:
+                cmds.append(self.q.get(timeout=1.0))
+                while True:
+                    cmds.append(self.q.get_nowait())
+            except queue.Empty:
+                pass
+            if not cmds and not CONNS:
+                continue
+            level = mute = None
+            for c in cmds:                              # surukleme sirasinda birikenlerden sonuncusu yeter
+                if c in ("m0", "m1"):
+                    mute = c == "m1"
+                elif c.isdigit():
+                    level = _clamp(int(c), 0, 100)
+            try:
+                v, m, name = vol_access(level, mute)
+                st = {"v": v, "m": int(m), "d": name[:80]}
+            except Exception as e:
+                st = None
+                if str(e) != self.err:
+                    self.err = str(e)
+                    log(T_("! Ses düzeyi okunamadı:"), e)
+            if st != self.state or cmds:
+                self.state = st
+                for c in list(CONNS):
+                    c.send(self.message())
+
+    def message(self):
+        return ("A," + json.dumps(self.state, separators=(",", ":"), ensure_ascii=False)).encode()
+
+
+VOLUME = Volume()
+
+
+def media_status():
+    if MEDIA.ok:
+        return True, L("hazır")
+    return False, L({"pkg": "paketler kurulu değil", "err": "Windows bilgi vermedi"}.get(MEDIA.why, "—"))
 # --------------------------------------------------------------------------
 #  QR kod (ek paket olmadan; byte modu, M seviyesi, surum 1-6)
 # --------------------------------------------------------------------------
@@ -1516,6 +1960,8 @@ def qr_text(text, border=2):
 #  Baslatma: masaustu penceresi (varsayilan) ya da konsol (--console)
 # --------------------------------------------------------------------------
 def start_server():
+    MEDIA.start()
+    VOLUME.start()
     try:
         srv = Server(("0.0.0.0", PORT), Handler)
     except OSError as e:
@@ -1526,10 +1972,10 @@ def start_server():
 
 def screen_status():
     if cv2 is None:
-        return False, L("kapalı — paketler kurulu değil")
+        return False, L("paketler kurulu değil")
     if not IS_WIN:
-        return True, L("hazır (test)")
-    return True, L("hazır (DXGI, hızlı)") if dxcam is not None else L("hazır (GDI)")
+        return True, L("hazır")
+    return True, L("hazır") if dxcam is not None else L("hazır (yavaş yakalama)")
 
 
 # --- Windows acilisinda baslat (kayit defteri, sadece bu kullanici)
@@ -1613,10 +2059,10 @@ def run_gui():
     import tkinter.font
     from tkinter import messagebox
 
-    # Sakin palet: yumusak koyu zemin, adacayi yesili, kirik beyaz
-    BG, CARD, LINE = "#1d201e", "#252926", "#30352f"
-    TX, MUTE, FAINT = "#e8e6df", "#9a9d93", "#6b6f66"
-    SAGE, SAGE_SOFT, INK, ROSE = "#a9c9a4", "#b9d4b2", "#1d201e", "#d9a3a0"
+    # Telefon arayuzuyle ayni renkler (page_part.py > :root)
+    BG, CARD, KEY_BG, KEY_ON, LINE = "#171a18", "#1f2321", "#292e2b", "#3b423d", "#2b302d"
+    TX, MUTE, FAINT = "#e8e6df", "#a9ada1", "#8a8f83"
+    SAGE, SAGE_DIM, INK, ROSE = "#a9c9a4", "#2f3b2e", "#171a18", "#dba29e"
     root = tk.Tk()
     root.withdraw()
     root.title("PC Remote")
@@ -1627,7 +2073,6 @@ def run_gui():
     fams = set(root.tk.call("font", "families"))
     SANS = next((f for f in ("Segoe UI Variable Text", "Segoe UI", "DejaVu Sans") if f in fams), "TkDefaultFont")
     DISP = next((f for f in ("Segoe UI Variable Display", "Segoe UI Semibold", "Segoe UI", "DejaVu Sans") if f in fams), SANS)
-    MONO = next((f for f in ("Cascadia Mono", "Consolas", "DejaVu Sans Mono") if f in fams), "TkFixedFont")
     try:
         icon = tk.PhotoImage(data=base64.b64encode(ICON_PNG).decode())
         root.iconphoto(True, icon)
@@ -1652,13 +2097,13 @@ def run_gui():
                x0, y1, x0, y1 - r, x0, y0 + r, x0, y0]
         return c.create_polygon(pts, smooth=True, **kw)
 
-    def pill_button(parent, text, cmd, bg_parent, fill=CARD, fg=TX, hover="#2e332f", width_of=None):
+    def pill_button(parent, text, cmd, bg_parent, fill=KEY_BG, fg=TX, hover=KEY_ON, width_of=None):
         f = (SANS, 10)
         meas = tk.font.Font(root, font=f)
         w = px(14) * 2 + max(meas.measure(t) for t in ([text] + (width_of or [])))
         h = px(32)
         c = tk.Canvas(parent, width=w, height=h, bg=bg_parent, highlightthickness=0, cursor="hand2")
-        shape = rrect(c, 1, 1, w - 1, h - 1, h // 2, fill=fill, outline="")
+        shape = rrect(c, 1, 1, w - 1, h - 1, px(10), fill=fill, outline="")
         label = c.create_text(w // 2, h // 2, text=text, fill=fg, font=f)
         c.bind("<Enter>", lambda e: c.itemconfig(shape, fill=hover))
         c.bind("<Leave>", lambda e: c.itemconfig(shape, fill=fill))
@@ -1673,10 +2118,10 @@ def run_gui():
         def draw():
             c.delete("all")
             on = var.get()
-            rrect(c, 1, 1, w - 1, h - 1, h // 2, fill=SAGE if on else "#3a3f39", outline="")
+            rrect(c, 1, 1, w - 1, h - 1, h // 2, fill=SAGE if on else KEY_ON, outline="")
             r = h // 2 - px(3)
             cx = w - h // 2 - 1 if on else h // 2 + 1
-            c.create_oval(cx - r, h // 2 - r, cx + r, h // 2 + r, fill=INK if on else "#c9c7bf", outline="")
+            c.create_oval(cx - r, h // 2 - r, cx + r, h // 2 + r, fill=INK if on else MUTE, outline="")
 
         def flip(e=None):
             var.set(not var.get())
@@ -1707,7 +2152,7 @@ def run_gui():
         box = ui.get("log")
         if box is not None and box.winfo_exists():
             box.config(state="normal")
-            box.insert("end", item[0] + render(parts).strip() + "\n")
+            box.insert("end", item[0], "t", render(parts).strip() + "\n")
             box.see("end")
             box.config(state="disabled")
 
@@ -1724,15 +2169,18 @@ def run_gui():
 
     def install_libs():
         installing[0] = True
-        b = ui["rows"]["scr"][0].__dict__.get("btn")
-        if b:
-            b.pack_forget()
+        for r, _ in ui["rows"].values():
+            if getattr(r, "btn", None):
+                r.btn.pack_forget()
 
         def job():
             rc = subprocess.call([sys.executable, "-m", "pip", "install", "--upgrade", "dxcam", "opencv-python",
                                   "pystray", "pillow"], creationflags=0x08000000 if IS_WIN else 0)
+            flags = 0x08000000 if IS_WIN else 0
+            subprocess.call([sys.executable, "-m", "pip", "install", "--upgrade"] + MEDIA_PKGS, creationflags=flags)
             importlib.invalidate_caches()
             load_screen_libs()
+            MEDIA.start()
             installing[0] = False
             log(T_("Paket kurulumu tamamlandı.") if rc == 0 else T_("Paket kurulumu başarısız oldu (kod %d).", rc))
         threading.Thread(target=job, daemon=True).start()
@@ -1755,65 +2203,65 @@ def run_gui():
         if "wrap" in ui:
             ui["wrap"].destroy()
         ui.clear()
-        wrap = tk.Frame(root, bg=BG, padx=px(22), pady=px(20))
+        wrap = tk.Frame(root, bg=BG, padx=px(14), pady=px(18))
         wrap.pack(fill="both", expand=True)
         ui["wrap"] = wrap
 
-        # --- ust: logo, ad, baglanti hapi
+        W, pad = px(436), px(18)
+
+        # --- ust: logo, ad, baglanti durumu
         head = tk.Frame(wrap, bg=BG)
-        head.pack(fill="x")
+        head.pack(fill="x", padx=(pad - px(4), 0))
         if icon is not None:
             small = icon.subsample(5 if sc < 1.4 else 4)
             tk.Label(head, image=small, bg=BG).pack(side="left")
             head.small = small
-        tt = tk.Frame(head, bg=BG)
-        tt.pack(side="left", padx=(px(11), 0))
-        tk.Label(tt, text="PC Remote", bg=BG, fg=TX, font=(DISP, 15, "bold")).pack(anchor="w")
-        tk.Label(tt, text=L("telefondan touchpad, klavye ve ekran"), bg=BG, fg=MUTE, font=(SANS, 9)).pack(anchor="w")
+        tk.Label(head, text="PC Remote", bg=BG, fg=TX, font=(DISP, 16, "bold")).pack(side="left", padx=(px(10), 0))
         f10 = tk.font.Font(root, font=(SANS, 10, "bold"))
         sw_, sh_ = px(40) + max(f10.measure(L("Bağlı değil")), f10.measure(L("Bağlı"))), px(30)
         st = tk.Canvas(head, width=sw_, height=sh_, bg=BG, highlightthickness=0)
         st.pack(side="right")
         dr = px(4)
-        ui["st"] = (st, rrect(st, 1, 1, sw_ - 1, sh_ - 1, sh_ // 2, fill=CARD, outline=""),
+        ui["st"] = (st, rrect(st, 1, 1, sw_ - 1, sh_ - 1, px(10), fill=CARD, outline=""),
                     st.create_oval(px(14) - dr, sh_ // 2 - dr, px(14) + dr, sh_ // 2 + dr, fill=FAINT, outline=""),
                     st.create_text(px(26), sh_ // 2, text=L("Bağlı değil"), anchor="w", fill=MUTE, font=(SANS, 10)))
         ui["st_on"] = None
 
-        # --- QR karti
+        # --- baglanma karti: solda QR, sagda adimlar, altta link
         m = qr_matrix(url)
         n = len(m)
-        cell = max(4, px(212) // n)
-        qside = cell * n
-        pad = px(22)
-        cw = max(qside + 2 * pad, px(356))
-        ch = qside + 2 * pad + px(52)
-        qc = tk.Canvas(wrap, width=cw, height=ch, bg=BG, highlightthickness=0)
-        qc.pack(pady=(px(18), px(14)))
-        rrect(qc, 0, 0, cw, ch, px(22), fill=SAGE_SOFT, outline="")
-        ox = (cw - qside) // 2
-        rrect(qc, ox - px(10), pad - px(10), ox + qside + px(10), pad + qside + px(10), px(12), fill="#f3f1ea", outline="")
+        cell = max(4, px(186) // n)
+        qside, edge = cell * n, px(12)
+        tile = qside + 2 * edge
+        ch = pad + tile + px(14) + px(34) + px(12)
+        qc = tk.Canvas(wrap, width=W, height=ch, bg=BG, highlightthickness=0)
+        qc.pack(pady=(px(18), px(10)))
+        rrect(qc, 0, 0, W, ch, px(18), fill=CARD, outline="")
+        rrect(qc, pad, pad, pad + tile, pad + tile, px(12), fill=TX, outline="")
         for y in range(n):
             for x in range(n):
                 if m[y][x]:
-                    qc.create_rectangle(ox + x * cell, pad + y * cell, ox + (x + 1) * cell, pad + (y + 1) * cell,
-                                        fill=INK, width=0)
-        qc.create_text(cw // 2, pad + qside + px(26), text=L("iPhone kamerasıyla okut"), fill=INK, font=(DISP, 11, "bold"))
-        qc.create_text(cw // 2, pad + qside + px(45), text=L("sonra Share → Add to Home Screen"), fill="#46573f", font=(SANS, 9))
-
-        # --- link
-        lr = tk.Frame(wrap, bg=CARD, padx=px(14), pady=px(10))
-        lr.pack(fill="x")
-        tk.Label(lr, text=url.replace("http://", ""), bg=CARD, fg=MUTE, font=(MONO, 9)).pack(side="left")
-        ui["cbtn"] = pill_button(lr, L("Kopyala"), copy, CARD, fill="#323831", fg=TX, hover="#3b423a",
-                                 width_of=[L("Kopyalandı")])
-        ui["cbtn"].pack(side="right")
+                    x0, y0 = pad + edge + x * cell, pad + edge + y * cell
+                    qc.create_rectangle(x0, y0, x0 + cell, y0 + cell, fill=INK, width=0)
+        sx, sw = pad + tile + px(22), W - tile - 2 * pad - px(22) - px(22)
+        items, y = [], 0
+        for i, step in enumerate((L("iPhone kamerasıyla okut"), L("Linki Safari'de aç"), L("Paylaş → Add to Home Screen"))):
+            items.append(qc.create_text(sx, y, text=str(i + 1), anchor="nw", fill=SAGE, font=(DISP, 11, "bold")))
+            t = qc.create_text(sx + px(22), y, text=step, anchor="nw", fill=TX, font=(SANS, 11), width=sw)
+            items.append(t)
+            y = qc.bbox(t)[3] + px(16)
+        for it in items:                                  # adimlari QR'a gore dikey ortala
+            qc.move(it, 0, pad + (tile - (y - px(16))) // 2)
+        ly = pad + tile + px(14) + px(17)
+        qc.create_text(pad, ly, text=url.replace("http://", ""), anchor="w", fill=MUTE, font=(SANS, 10))
+        ui["cbtn"] = pill_button(qc, L("Kopyala"), copy, CARD, width_of=[L("Kopyalandı")])
+        qc.create_window(W - px(12), ly, window=ui["cbtn"], anchor="e")
 
         # --- durum
         rows = {}
         stf = tk.Frame(wrap, bg=BG)
-        stf.pack(fill="x", pady=(px(14), px(4)))
-        for key, title in (("dev", L("Telefon")), ("scr", L("Canlı ekran")), ("tch", L("Dokunmatik"))):
+        stf.pack(fill="x", padx=pad, pady=(px(6), 0))
+        for key, title in (("dev", L("Telefon")), ("scr", L("Ekran")), ("tch", L("Dokunmatik")), ("med", L("Oynatıcı"))):
             r = tk.Frame(stf, bg=BG)
             r.pack(fill="x", pady=px(4))
             tk.Label(r, text=title, bg=BG, fg=MUTE, font=(SANS, 10)).pack(side="left")
@@ -1821,30 +2269,32 @@ def run_gui():
             v.pack(side="right")
             rows[key] = (r, v)
         ui["rows"] = rows
-        if not screen_status()[0] and not FROZEN and IS_WIN and not installing[0]:
-            b = pill_button(rows["scr"][0], L("Kur"), install_libs, BG, fill=SAGE, fg=INK, hover=SAGE_SOFT)
-            b.pack(side="right", padx=(px(10), 0))
-            rows["scr"][0].btn = b
-        tk.Frame(wrap, bg=LINE, height=1).pack(fill="x", pady=(px(8), px(10)))
+        if (not screen_status()[0] or MEDIA.why == "pkg") and not FROZEN and IS_WIN and not installing[0]:
+            row = rows["scr"][0] if not screen_status()[0] else rows["med"][0]
+            row.btn = pill_button(row, L("Kur"), install_libs, BG, fill=SAGE, fg=INK, hover="#bfd8ba")
+            row.btn.pack(side="right", padx=(0, px(10)))
+        tk.Frame(wrap, bg=LINE, height=1).pack(fill="x", padx=pad, pady=px(12))
 
         # --- olaylar
         lh = tk.Frame(wrap, bg=BG)
-        lh.pack(fill="x", pady=(0, px(4)))
+        lh.pack(fill="x", padx=pad, pady=(0, px(4)))
         tk.Label(lh, text=L("Olaylar"), bg=BG, fg=MUTE, font=(SANS, 10)).pack(side="left")
         switch(lh, dbg, set_dbg).pack(side="right")
         tk.Label(lh, text=L("ayrıntılı"), bg=BG, fg=FAINT, font=(SANS, 9)).pack(side="right", padx=(0, px(8)))
-        box = tk.Text(wrap, height=6, bg=BG, fg="#b7b9b0", font=(MONO, 8), bd=0, highlightthickness=0,
-                      wrap="word", padx=0, pady=px(2))
-        box.pack(fill="both", expand=True)
-        box.insert("end", "".join(t + render(p).strip() + "\n" for t, p in history))
+        box = tk.Text(wrap, height=5, width=20, bg=BG, fg=MUTE, font=(SANS, 9), bd=0, highlightthickness=0,
+                      wrap="word", padx=0, pady=px(2), spacing1=px(2), cursor="arrow")
+        box.pack(fill="both", expand=True, padx=pad)
+        box.tag_config("t", foreground=FAINT)
+        for tm, p in history:
+            box.insert("end", tm, "t", render(p).strip() + "\n")
         box.see("end")
         box.config(state="disabled")
         ui["log"] = box
-        tk.Frame(wrap, bg=LINE, height=1).pack(fill="x", pady=(px(8), px(12)))
+        tk.Frame(wrap, bg=LINE, height=1).pack(fill="x", padx=pad, pady=(px(8), px(14)))
 
         # --- alt: baslangic, dil, cikis
         foot = tk.Frame(wrap, bg=BG)
-        foot.pack(fill="x")
+        foot.pack(fill="x", padx=(pad, 0))
         if IS_WIN:
             switch(foot, auto, set_auto).pack(side="left")
             tk.Label(foot, text=L("Windows açılınca başlat"), bg=BG, fg=TX, font=(SANS, 10)).pack(side="left", padx=(px(9), 0))
@@ -1858,14 +2308,14 @@ def run_gui():
             lab.bind("<Button-1>", lambda e, c=code: set_lang(c))
         if tray:
             tk.Label(wrap, text=L("Çarpıya basınca saat yanındaki tepside çalışmaya devam eder."), bg=BG, fg=FAINT,
-                     font=(SANS, 8)).pack(anchor="w", pady=(px(10), 0))
+                     font=(SANS, 9)).pack(anchor="w", padx=pad, pady=(px(12), 0))
         refresh()
 
     def breathe():
         st = ui.get("st")
         if st and ui.get("st_on") and st[0].winfo_exists():
             t = (1 - math.cos(time.time() * 2 * math.pi / 3.2)) / 2      # 3.2 sn'lik yumusak dalga
-            st[0].itemconfig(st[1], fill=mix("#2b3a2a", "#34483a", t))
+            st[0].itemconfig(st[1], fill=mix(SAGE_DIM, "#3a4a39", t))
             st[0].itemconfig(st[2], fill=mix(SAGE, "#d8ead2", t))
         root.after(60, breathe)
 
@@ -1876,7 +2326,7 @@ def run_gui():
         if st and ui.get("st_on") != on:
             ui["st_on"] = on
             if on:
-                st[0].itemconfig(st[3], text=L("Bağlı"), fill=SAGE_SOFT, font=(SANS, 10, "bold"))
+                st[0].itemconfig(st[3], text=L("Bağlı"), fill=SAGE, font=(SANS, 10, "bold"))
             else:
                 st[0].itemconfig(st[1], fill=CARD)
                 st[0].itemconfig(st[2], fill=FAINT)
@@ -1888,7 +2338,9 @@ def run_gui():
             rows["scr"][1].config(text=L("kuruluyor…") if installing[0] else txt,
                                   fg=SAGE if ok else (MUTE if installing[0] else ROSE))
             t_ok = bool(TOUCH and TOUCH.ok)
-            rows["tch"][1].config(text=L("hazır") if t_ok else L("fare ile taklit"), fg=SAGE if t_ok else MUTE)
+            rows["tch"][1].config(text=L("hazır") if t_ok else L("fare gibi çalışır"), fg=SAGE if t_ok else MUTE)
+            m_ok, m_txt = media_status()
+            rows["med"][1].config(text=m_txt, fg=SAGE if m_ok else MUTE)
         if tray:
             try:
                 tray.title = "PC Remote — " + (L("bağlı: ") + ", ".join(peers) if peers else L("bağlı değil"))
@@ -2081,9 +2533,11 @@ def main():
 # --------------------------------------------------------------------------
 BAD_PAGE = """<!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>PC Remote</title></head>
-<body style="background:#0a0a0c;color:#ddd;font:17px -apple-system,sans-serif;padding:24px">
-<h3>Link eksik ya da yanlış</h3><p>PC'deki PC Remote penceresindeki QR'ı okut ya da oradaki linki aynen aç
-(sonundaki <b>?k=...</b> kısmı dahil).</p></body></html>"""
+<body style="margin:0;min-height:100vh;display:grid;place-content:center;gap:28px;text-align:center;background:#171a18;color:#a9ada1;
+font:16px/1.5 ui-rounded,-apple-system,sans-serif;padding:32px;box-sizing:border-box">
+<div><b style="color:#e8e6df;font-size:22px">Bu link eksik</b><br>PC Remote penceresindeki QR'ı telefonun kamerasıyla okut.</div>
+<div><b style="color:#e8e6df;font-size:22px">This link is incomplete</b><br>Scan the QR code in the PC Remote window with your phone camera.</div>
+</body></html>"""
 
 PAGE = r"""<!DOCTYPE html>
 <html lang="tr">
@@ -2094,228 +2548,313 @@ PAGE = r"""<!DOCTYPE html>
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="PC Remote">
-<meta name="theme-color" content="#0a0a0c">
+<meta name="theme-color" content="#171a18">
 <link rel="apple-touch-icon" sizes="180x180" href="/icon.png?v=1.6">
 <link rel="icon" type="image/png" href="/icon.png?v=1.6">
 <title>PC Remote</title>
 <style>
-:root{--bg:#0a0a0c;--s1:#141418;--s2:#1d1d22;--s3:#2b2b32;--line:rgba(255,255,255,.07);--tx:#f2f2f7;--tx2:#8d8d96;
-  --ac:#0a84ff;--warn:#ff9f0a;--ok:#30d158;--bad:#ff453a}
+/* ===== tasarim sistemi: PC penceresiyle ayni renkler (main_part.py > run_gui) =====
+   renk: zemin < yuzey < tus < basili; tek vurgu adacayi, tek uyari gul
+   yazi: 12 / 14 / 16 / 22    kose: 12 / 16 / 26    bosluk: 4'un katlari */
+:root{--bg:#171a18;--s1:#1f2321;--s2:#292e2b;--s3:#3b423d;
+  --tx:#e8e6df;--tx2:#a9ada1;--tx3:#8a8f83;--ac:#a9c9a4;--acd:#2f3b2e;--ink:#171a18;--bad:#dba29e;
+  --glass:rgba(31,35,33,.86);--track:rgba(232,230,223,.15);
+  --r1:12px;--r2:16px;--r3:26px;
+  --font:ui-rounded,"SF Pro Rounded",-apple-system,BlinkMacSystemFont,system-ui,sans-serif;
+  --st:env(safe-area-inset-top);--sb:env(safe-area-inset-bottom);--sl:env(safe-area-inset-left);--sr:env(safe-area-inset-right)}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 *:not(input):not(textarea){-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
-html,body{margin:0;height:100%;background:var(--bg);color:var(--tx);overflow:hidden;overscroll-behavior:none;
-  font:15px/1.25 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--tx);overflow:hidden;overscroll-behavior:none;font:500 14px/1.35 var(--font)}
 [hidden]{display:none!important}
-button{font:inherit;color:inherit;border:0;background:none;padding:0;margin:0;touch-action:manipulation;cursor:pointer}
+button{font:inherit;font-weight:600;color:inherit;border:0;background:none;padding:0;margin:0;touch-action:manipulation;cursor:pointer}
+button *{pointer-events:none}                 /* ikon degisirken dokunus dugmede kalsin */
 svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;display:block}
 i[data-ic]{display:grid;place-items:center}
 
-#app{position:fixed;inset:0;display:grid;gap:8px;
-  padding:calc(env(safe-area-inset-top) + 6px) calc(env(safe-area-inset-right) + 10px) calc(env(safe-area-inset-bottom) + 8px) calc(env(safe-area-inset-left) + 10px);
-  grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto auto minmax(0,1fr) auto;
-  grid-template-areas:"top" "video" "keys" "pad" "btns"}
-/* dikeyde duzeni asagi kaydir, ekranda ortala (ust bar basparmaga yakin olsun) */
-#app.port:not(.screen):not(.kbo){padding-top:calc(env(safe-area-inset-top) + 46px);padding-bottom:calc(env(safe-area-inset-bottom) + 20px)}
-#app.kbo{padding-bottom:6px}
-#top{grid-area:top}#vbox{grid-area:video}#keys{grid-area:keys}#pad{grid-area:pad}#btns{grid-area:btns}
-#app:not(.screen) #vbox{display:none}
-#ltb{display:none}
-#app.land:not(.screen){grid-template-columns:minmax(300px,44%) minmax(0,1fr);grid-template-rows:auto auto minmax(0,1fr) auto;
-  grid-template-areas:"top pad" "keys pad" ". pad" "btns pad"}
-/* ekran modu: her yonde tam ekran */
-#app.screen{display:block;padding:0}
-#app.screen>#top,#app.screen>#keys,#app.screen>#pad,#app.screen>#btns{display:none}
-#app.screen #vbox{position:absolute;inset:0;border-radius:0;border:0}
-#app.screen #ltb{display:flex}
-#app.screen.kbo #ltb{display:none}
-#app.screen.kbo #skeys{display:grid}
-#app.screen.kbo.land #vbox{bottom:52px}
-#app.screen.kbo.port #vbox{bottom:98px}
+/* ---- iskelet ---- */
+#app{position:fixed;inset:0;gap:10px;padding:calc(var(--st) + 6px) calc(var(--sr) + 10px) calc(var(--sb) + 8px) calc(var(--sl) + 10px)}
+#app.port{display:flex;flex-direction:column}
+#app.port>*{flex:none}
+/* dikeyde her sey biraz asagida: ust cubuk basparmaga yaklassin */
+#app.port:not(.screen):not(.kbo){padding-top:calc(var(--st) + clamp(10px,5.6vh,46px));padding-bottom:calc(var(--sb) + 18px)}
+#app.port.kbo{gap:8px;padding-bottom:8px}
+#app.port>#pad,#app.port>#player{flex:1;min-height:0}
+#app.land{display:grid;column-gap:14px;row-gap:8px;grid-template-columns:minmax(290px,44%) minmax(0,1fr);
+  grid-template-rows:auto minmax(0,2.1fr) minmax(0,1.1fr) minmax(0,1.3fr);grid-template-areas:"top top" "keys pad" "deck pad" "btns pad"}
+#app.land.typing:not(.screen){grid-template-rows:auto minmax(0,1fr);grid-template-areas:"tbar tbar" "keys pad"}
+#app.land.typing:not(.screen)>#top,#app.typing:not(.screen)>#deck,#app.land.typing:not(.screen)>#btns{display:none}
+#top{grid-area:top}#keys{grid-area:keys}#pad{grid-area:pad}#deck{grid-area:deck}#btns{grid-area:btns}
+#app:not(.screen)>#vbox,#player,#ltb,#skeys{display:none}
+#app.player>#keys,#app.player>#pad,#app.player>#deck,#app.player>#btns,#app.player>#tbar{display:none}
+#app.player>#player{display:flex}
+#app.player.land{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr);grid-template-areas:"top" "player"}
+#app.screen{display:block;padding:0;background:#000}
+#app.screen>#top,#app.screen>#keys,#app.screen>#pad,#app.screen>#deck,#app.screen>#btns{display:none}
+#app.screen>#ltb{display:grid}
+#app.screen.kbo>#ltb{display:none}
+#app.screen.kbo>#skeys{display:grid}
+/* sekme gecisi: kisa, dokunusu bekletmez */
+@keyframes in{from{opacity:.25;transform:translateY(6px)}}
+#app.sw>#keys,#app.sw>#pad,#app.sw>#deck,#app.sw>#btns,#app.sw>#player{animation:in .18s ease-out}
 
-/* ust cubuk */
-#top{display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:8px}
-#pill{display:flex;align-items:center;gap:6px;height:34px;padding:0 11px;border-radius:999px;background:var(--s1);
-  border:1px solid var(--line);font-size:12px;font-weight:600;color:var(--tx2);font-variant-numeric:tabular-nums;white-space:nowrap}
-#dot{width:8px;height:8px;border-radius:50%;background:var(--bad);box-shadow:0 0 0 3px rgba(255,69,58,.18);transition:.3s}
-#dot.on{background:var(--ok);box-shadow:0 0 0 3px rgba(48,209,88,.18)}
-.seg{display:flex;background:var(--s1);border:1px solid var(--line);border-radius:12px;padding:3px;gap:3px}
-.seg button{flex:1;height:30px;border-radius:9px;font-size:13px;font-weight:600;color:var(--tx2);display:flex;
-  align-items:center;justify-content:center;gap:6px;transition:background .2s,color .2s;padding:0 8px;white-space:nowrap}
-.seg button svg{width:16px;height:16px}
-.seg button.sel{background:var(--s3);color:var(--tx);box-shadow:0 1px 3px rgba(0,0,0,.35)}
-#modeseg{justify-self:center;width:100%;max-width:260px}
-.ib{width:38px;height:38px;border-radius:12px;background:var(--s1);border:1px solid var(--line);display:grid;place-items:center;
-  transition:transform .1s,background .15s}
-.ib:active,.ib.on{background:var(--ac);transform:scale(.94)}
+/* ---- ortak parcalar: basinca aninda, birakinca yumusak ---- */
+.k,.mb,.ib,.pb,.pk,.tile,.pbtn,.chip,#acb{transition:background-color .2s,color .2s,transform .2s}
+.k.on,.mb.on,.pb.on,.pk.on,.tile.on,.ib:active,.pbtn:active,.chip:active,#acb:active{transition-duration:0s;transform:scale(.95)}
+.k,.mb,.pk,.tile{background:var(--s2);color:var(--tx);display:grid;place-items:center}
+.k.on,.mb.on,.pk.on,.tile.on,.ib:active{background:var(--s3)}
+.ib{width:44px;height:44px;border-radius:var(--r2);display:grid;place-items:center;color:var(--tx2)}
+.kbb.on,.ib.on,.k.act,#skb.on{background:var(--ac)!important;color:var(--ink)!important}
+.seg{position:relative;display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);background:var(--s1);border-radius:var(--r2);padding:4px}
+.seg button{height:36px;border-radius:var(--r1);font-size:14px;color:var(--tx2);padding:0 10px;white-space:nowrap;transition:color .2s,background-color .2s;position:relative}
+.seg button.sel{color:var(--ac);background:var(--acd)}
 
-/* tuslar */
-#keys{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:6px}
-.k{height:40px;border-radius:12px;background:var(--s2);display:grid;place-items:center;font-size:13px;font-weight:600;
-  color:#e5e5ea;transition:transform .08s,background .12s,color .12s}
-.k svg{width:18px;height:18px}
-.k.on{background:var(--ac);color:#fff;transform:scale(.93)}
-.k.act{background:var(--warn);color:#1a1200}
+/* ---- ust cubuk ---- */
+#top{display:grid;grid-template-columns:52px minmax(0,1fr) 44px;align-items:center;gap:6px}
+#pill{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--tx3);font-variant-numeric:tabular-nums;white-space:nowrap}
+#dot{width:8px;height:8px;border-radius:50%;background:var(--bad);animation:br 1.6s ease-in-out infinite;flex:none}
+#dot.on{background:var(--ac);animation:none}
+@keyframes br{50%{opacity:.3}}
+#modeseg{justify-self:center;width:100%;max-width:330px}
+#modeseg::before{content:'';position:absolute;top:4px;bottom:4px;left:4px;width:calc((100% - 8px)/3);border-radius:var(--r1);background:var(--acd);
+  transform:translateX(calc(var(--i,0)*100%));transition:transform .2s cubic-bezier(.3,.8,.3,1)}
+#modeseg button{padding:0}
+#modeseg button.sel{background:none}
+#gear{justify-self:end}
 
-/* touchpad */
-#pad{position:relative;border-radius:22px;background:var(--s1);border:1px solid var(--line);touch-action:none;overflow:hidden;
-  background-image:radial-gradient(rgba(255,255,255,.045) 1px,transparent 1.2px);background-size:22px 22px;min-height:90px}
-#hint{position:absolute;left:0;right:0;bottom:12px;text-align:center;font-size:11px;line-height:1.6;color:#4a4a52;padding:0 14px;pointer-events:none}
-#hint b{color:#6a6a74;font-weight:600}
-#app.screen.port #hint{display:none}
-.dotf{position:absolute;left:-30px;top:-30px;width:60px;height:60px;border-radius:50%;pointer-events:none;opacity:0;
-  background:radial-gradient(circle,rgba(10,132,255,.42),rgba(10,132,255,0) 68%);transition:opacity .18s}
+/* ---- touchpad ---- */
+#keys{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px}
+.k{height:44px;border-radius:var(--r1);font-size:14px}
+#keys .w2{grid-column:span 2}
+#deck{display:grid;grid-template-columns:1fr 1fr 1.3fr 1fr 1fr;gap:6px}
+#deck .k{height:54px;border-radius:var(--r2)}
+#deck svg{width:24px;height:24px}
+#btns{display:grid;grid-template-columns:1fr 78px 1fr;gap:6px;height:68px}
+.mb{border-radius:var(--r2);font-size:16px}
+.kbb svg{width:26px;height:26px}
+#app.land #keys .k,#app.land #deck .k,#app.land .mb,#app.land #btns{height:auto;min-height:0}
+#app.land #keys{grid-auto-rows:minmax(0,1fr)}
+#pad{position:relative;border-radius:var(--r3);background:radial-gradient(110% 80% at 50% 45%,#232825,var(--s1) 70%);touch-action:none;overflow:hidden;min-height:60px}
+#hint{position:absolute;inset:0;display:grid;place-content:center;text-align:center;line-height:1.9;color:var(--tx3);padding:0 14px;pointer-events:none;transition:opacity .25s}
+#hint b{color:var(--tx2);font-weight:600}
+.lg{display:grid;grid-template-columns:auto auto;gap:0 14px;text-align:left}
+.lg b{text-align:right}
+#pad.used #hint,#app.typing #hint,#app.off #hint{opacity:0}
+.dotf{position:absolute;left:-38px;top:-38px;width:76px;height:76px;border-radius:50%;pointer-events:none;opacity:0;
+  background:radial-gradient(circle,rgba(169,201,164,.34),rgba(169,201,164,0) 68%);transition:opacity .2s}
 .ring{position:absolute;left:-32px;top:-32px;width:64px;height:64px;pointer-events:none;z-index:3}
-.ring::after{content:'';position:absolute;inset:0;border-radius:50%;border:3px solid var(--ac);opacity:0;transform:scale(.3)}
+.ring::after{content:'';position:absolute;inset:0;border-radius:50%;border:2.5px solid var(--ac);opacity:0;transform:scale(.3)}
 .ring.charge::after{animation:chg .36s ease-out .12s both}
-.ring.armed::after{opacity:1;transform:scale(1);background:rgba(10,132,255,.2);transition:background .2s}
+.ring.armed::after{opacity:1;transform:scale(1);background:rgba(169,201,164,.2);transition:background .2s}
 .ring.tap::after{animation:tap .38s ease-out both}
 @keyframes chg{to{opacity:.85;transform:scale(1)}}
 @keyframes tap{from{opacity:.9;transform:scale(.35)}to{opacity:0;transform:scale(1.25)}}
 
-/* alt butonlar */
-#btns{display:grid;grid-template-columns:1fr 64px 1fr;gap:8px;height:60px}
-.mb{border-radius:18px;background:var(--s2);font-weight:600;font-size:15px;color:#e5e5ea;display:grid;place-items:center;
-  transition:transform .08s,background .12s}
-.mb.on{background:var(--ac);color:#fff;transform:scale(.96)}
-.kbb.on{background:var(--ac);color:#fff}
-.kbb svg{width:24px;height:24px}
-#app.land #btns{height:64px}
+/* ---- baglanti yok: kisa kopmalarda titremesin diye biraz bekler, gelince hemen kalkar ---- */
+#off{position:absolute;left:24px;right:24px;top:50%;transform:translateY(-50%);z-index:15;display:grid;justify-items:center;gap:6px;text-align:center;
+  opacity:0;pointer-events:none}
+#off b{font-size:16px;font-weight:600}
+#off p{margin:0;max-width:290px;color:var(--tx2)}
+#off i{width:44px;height:44px;margin-bottom:10px;border-radius:50%;border:2.5px solid var(--bad)}
+#app.off #off i{animation:pul 1.8s ease-out infinite}
+@keyframes pul{from{transform:scale(.35);opacity:1}to{transform:scale(1.2);opacity:0}}
+#app.off #off{opacity:1;transition:opacity .3s .8s}
+#app.off>#keys,#app.off>#pad,#app.off>#deck,#app.off>#btns,#app.off>#vbox,#app.off #pl,#app.off #pr{opacity:.07;transition:opacity .3s .8s}
 
-/* canli ekran */
-#vbox{position:relative;background:#000;border-radius:16px;border:1px solid var(--line);overflow:hidden;touch-action:none}
+/* ---- yazma cubugu ---- */
+#tbar{display:none;grid-area:tbar;align-items:center;gap:6px;min-width:0}
+#app.typing>#tbar{display:flex}
+#tw{position:relative;flex:1;min-width:0;height:44px;border-radius:var(--r1);background:var(--s2);overflow:hidden}
+#txc{width:100%;height:100%;border:0;border-radius:0;background:none;color:var(--tx);caret-color:var(--ac);font:500 16px/1.25 var(--font);
+  padding:0 12px 0 8px;margin:0;outline:none;-webkit-appearance:none;appearance:none}
+#tw span{position:absolute;left:16px;right:8px;top:0;line-height:44px;color:var(--tx3);pointer-events:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#tph1.has,#app.corr #tph0,#app:not(.corr) #tph1,#app:not(.corr) #txc{display:none}
+#acb{flex:none;height:44px;padding:0 14px;border-radius:var(--r1);background:var(--s2);color:var(--tx2);font-size:14px}
+#app.corr #acb{background:var(--acd);color:var(--ac)}
+#tbx{display:none}
+#app.land.typing:not(.screen) #tbx{display:grid;background:var(--s2)}
+#txt{position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;border:0;padding:0;font-size:16px;caret-color:transparent}
+#hapl{position:fixed;left:-200px;top:0;opacity:0;pointer-events:none}
+
+/* ---- oynatici ---- */
+#player{grid-area:player;min-height:0;min-width:0;position:relative;gap:16px;flex-direction:column}
+#pbg{position:fixed;inset:-60px;z-index:-1;background-size:cover;background-position:center;filter:blur(60px) saturate(1.1);opacity:0;transition:opacity .6s;
+  pointer-events:none;-webkit-transform:translateZ(0);-webkit-mask-image:linear-gradient(#000 25%,transparent 80%);mask-image:linear-gradient(#000 25%,transparent 80%)}
+#app.player #pbg.on{opacity:.3}
+#pl{flex:1;min-height:0;min-width:0;display:flex;flex-direction:column;gap:16px}
+#pab{flex:1;min-height:0;min-width:0;display:grid;place-items:end center}
+#part{display:block;object-fit:cover;border-radius:var(--r2);background:var(--s2)}
+#pno{width:104px;height:104px;border-radius:50%;background:var(--s1);display:grid;place-items:center;color:var(--tx3)}
+#pno svg{width:44px;height:44px;stroke-width:1.6}
+#player.empty #pl{justify-content:center;text-align:center;align-items:center}
+#player.empty #pab{flex:none}
+#psrc{display:flex;gap:6px;justify-content:center;flex-wrap:wrap}
+.chip{height:36px;padding:0 14px;border-radius:var(--r1);background:var(--glass);font-size:14px;color:var(--tx2);display:flex;align-items:center;gap:8px}
+.chip::before{content:'';width:6px;height:6px;border-radius:50%;background:currentColor;opacity:.4}
+.chip.run::before{background:var(--ac);opacity:1}
+.chip.sel{background:var(--acd);color:var(--ac)}
+#ptt{min-width:0;max-width:100%}
+#pt{font-size:22px;font-weight:600;line-height:1.25;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+#pa{color:var(--tx2);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#pr{display:flex;flex-direction:column;gap:14px;min-width:0}
+.sl{position:relative;height:36px;touch-action:none}
+.sl::before,.sl .fi{content:'';position:absolute;left:0;top:15px;height:6px;border-radius:6px;background:var(--track);transition:height .12s,top .12s}
+.sl::before{right:0}
+.sl .fi{background:var(--ac);width:0}
+.sl.on::before,.sl.on .fi{height:10px;top:13px}
+.sl .do{position:absolute;top:18px;left:0;width:18px;height:18px;margin:-9px 0 0 -9px;border-radius:50%;background:var(--tx);transition:transform .12s}
+.sl.on .do{transform:scale(1.3)}
+#pbub{position:absolute;bottom:40px;left:0;transform:translateX(-50%);padding:6px 12px;border-radius:var(--r1);background:var(--ac);color:var(--ink);font-size:16px;font-weight:600;
+  opacity:0;transition:opacity .12s;pointer-events:none;font-variant-numeric:tabular-nums}
+#pbar.on #pbub{opacity:1}
+#ptm{display:grid;grid-template-columns:1fr auto 1fr;color:var(--tx2);font-variant-numeric:tabular-nums}
+#ptm span:last-child{text-align:right}
+#pend{color:var(--tx3)}
+#pct{display:flex;align-items:center;justify-content:space-between}
+.pb{flex:none;width:46px;height:56px;border-radius:var(--r2);display:grid;place-items:center;position:relative}
+.pb svg{width:26px;height:26px}
+.pb.sm{width:40px;color:var(--tx3)}.pb.sm svg{width:20px;height:20px}
+.pb.on{background:var(--track)}
+.pb.ac{color:var(--ac)}
+.pb.ac::after{content:attr(data-n);position:absolute;bottom:3px;font-size:12px;line-height:1}
+.pb[disabled]{opacity:.28;pointer-events:none}
+.pb.j svg{width:36px;height:36px;stroke-width:1.6}.pb.j b{position:absolute;font-size:12px;font-weight:600;line-height:1;top:23px}
+#pp{width:76px;height:76px;border-radius:50%;background:var(--ac);color:var(--ink)}
+#pp svg{width:36px;height:36px}
+#pp.on{background:#bfd8ba}
+#pvl{display:grid;grid-template-columns:44px minmax(0,1fr) 42px;align-items:center;column-gap:8px}
+#pvl .pb{width:44px;height:44px;place-items:center start}#pvl .pb.on{background:none;color:var(--ac)}#pvl .pb svg{width:24px;height:24px}
+#pvn{text-align:right;color:var(--tx2);font-variant-numeric:tabular-nums}
+#pvd{grid-column:2/4;font-size:12px;color:var(--tx3);margin-top:-6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#pvl.off{opacity:.3;pointer-events:none}
+#pks{display:flex;gap:6px}
+.pk{flex:1 1 auto;min-width:0;height:58px;border-radius:var(--r2);font-size:12px;align-content:center;gap:4px}
+#pks .pk:not(.on){background:var(--glass)}
+.pk span{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pk b{font-size:14px;font-weight:600;line-height:20px}
+#app.land #player{flex-direction:row;gap:24px;align-items:stretch}
+#app.land #pl{gap:8px}
+#app.land #pr{flex:1.15;justify-content:space-between;gap:2px}
+#app.land .empty #pr{justify-content:center;gap:12px}
+#app.land #pt{font-size:16px;-webkit-line-clamp:1}
+#app.land .sl{height:30px}#app.land .sl::before,#app.land .sl .fi{top:12px}#app.land .sl.on::before,#app.land .sl.on .fi{top:10px}#app.land .sl .do{top:15px}
+#app.land #pp{width:62px;height:62px}#app.land .pb:not(#pp){height:44px}#app.land .pb.j b{top:17px}
+#app.land .pk{height:46px;gap:1px}
+
+/* ---- ekran modu ---- */
+#vbox{position:relative;background:#000;overflow:hidden;touch-action:none}
+#app.screen #vbox{position:absolute;inset:0}
 #cv{position:absolute;inset:0;width:100%;height:100%;display:block}
-#cur{position:absolute;left:0;top:0;width:24px;height:24px;pointer-events:none;opacity:0;z-index:2;will-change:transform;
-  filter:drop-shadow(0 1px 1.5px rgba(0,0,0,.55))}
+#cur{position:absolute;left:0;top:0;width:24px;height:24px;pointer-events:none;opacity:0;z-index:2;will-change:transform;filter:drop-shadow(0 1px 1.5px rgba(0,0,0,.55))}
 #cur svg{width:24px;height:24px;overflow:visible}
 #cur .cw{transform-origin:12px 12px;animation:sp .9s linear infinite}
-#vmsg{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;
-  text-align:center;padding:20px;color:var(--tx2);font-size:13px;line-height:1.5;pointer-events:none;z-index:4}
-#vmsg.hint{background:rgba(0,0,0,.55);color:#fff;font-size:14px}
-#vmsg b{color:#fff}
+#vmsg{position:absolute;inset:0;display:grid;place-content:center;justify-items:center;gap:14px;text-align:center;padding:20px;color:var(--tx2);line-height:1.9;pointer-events:none;z-index:4}
+#vmsg.hint{background:rgba(10,12,11,.72)}
+#vmsg b{color:var(--tx);font-weight:600}
 .vmc{max-width:340px}
-#vmsg code{background:var(--s2);padding:2px 6px;border-radius:6px;color:#fff}
-.spin{width:26px;height:26px;border-radius:50%;border:3px solid rgba(255,255,255,.15);border-top-color:#fff;animation:sp 0.8s linear infinite}
+.spin{width:28px;height:28px;border-radius:50%;border:2.5px solid var(--track);border-top-color:var(--ac);animation:sp .8s linear infinite}
 @keyframes sp{to{transform:rotate(360deg)}}
-#zchip{position:absolute;top:8px;left:calc(env(safe-area-inset-left)*0 + 8px);z-index:5;display:none;align-items:center;gap:6px;height:30px;
-  padding:0 10px;border-radius:999px;background:rgba(20,20,24,.72);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
-  font-size:12px;font-weight:700;font-variant-numeric:tabular-nums}
-#zchip svg{width:14px;height:14px}
+#zchip,#rot{background:var(--glass);border-radius:var(--r1);align-items:center;gap:8px}
+#zchip{position:absolute;left:calc(var(--sl) + 10px);top:calc(var(--st) + 10px);z-index:5;display:none;height:40px;padding:0 14px;font-variant-numeric:tabular-nums}
 #zchip.on{display:flex}
-#app.screen #zchip{left:calc(env(safe-area-inset-left) + 10px);top:calc(env(safe-area-inset-top) + 10px)}
-
-/* ekran modu arac cubugu: yatayda sagda, dikeyde altta */
-#ltb{position:absolute;z-index:6;gap:7px;align-items:center;transition:opacity .45s}
-#app.land #ltb{right:calc(env(safe-area-inset-right) + 8px);top:50%;transform:translateY(-50%);flex-direction:column}
-#app.port #ltb{left:50%;bottom:calc(env(safe-area-inset-bottom) + 14px);transform:translateX(-50%);flex-direction:row;
-  padding:6px 8px;border-radius:24px;background:rgba(28,28,32,.55);border:1px solid rgba(255,255,255,.07);
-  backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px)}
-#ltb.idle{opacity:.35}
-#ltb .ib{width:42px;height:42px;border-radius:14px;background:rgba(28,28,32,.62);border:1px solid rgba(255,255,255,.08);
-  backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
-#app.port #ltb .ib{background:transparent;border-color:transparent;backdrop-filter:none;-webkit-backdrop-filter:none}
-#app.port #ltb .ib.on{background:var(--ac)}
-#lst{font-size:10px;font-weight:700;color:#ddd;background:rgba(28,28,32,.62);border-radius:999px;padding:3px 7px;min-width:42px;white-space:nowrap;
-  text-align:center;font-variant-numeric:tabular-nums;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
-#app.port #lst{background:transparent;backdrop-filter:none;-webkit-backdrop-filter:none}
-#lst.off{color:var(--bad)}
-/* klavye acikken ust seride tuslar */
-#skeys{display:none;position:absolute;left:0;right:0;bottom:0;gap:6px;z-index:7;background:#0c0c0f;border-top:1px solid var(--line);
-  padding:6px calc(env(safe-area-inset-right) + 8px) 6px calc(env(safe-area-inset-left) + 8px)}
+#rot{position:absolute;left:50%;top:calc(var(--st) + 14px);transform:translateX(-50%);z-index:8;display:flex;padding:11px 16px;pointer-events:none;opacity:0;transition:opacity .4s;white-space:nowrap}
+#rot.on{opacity:1}
+#app.typing #rot{display:none}
+#ltb{position:absolute;z-index:6;transition:opacity .45s}
+#ltb.idle{opacity:.4}
+#ltb .ib{color:var(--tx)}
+#ltb small{display:none}
+#lst{font-size:12px;color:var(--tx3);text-align:center;font-variant-numeric:tabular-nums;white-space:nowrap}
+#app.port #ltb{left:10px;right:10px;bottom:calc(var(--sb) + 14px);grid-template-columns:repeat(5,auto);gap:4px 0;padding:4px;border-radius:var(--r2)}
+#app.port #ltb .ib{width:auto;height:62px;align-content:center;gap:5px;border-radius:var(--r1)}
+#app.port #ltb::before{content:'';position:absolute;inset:21px 0 0;z-index:-1;border-radius:var(--r2);background:var(--glass)}
+#app.port #ltb .ib svg{width:24px;height:24px}
+#app.port #ltb small{display:block;font-size:12px;font-weight:500;color:var(--tx2)}
+#app.port #ltb .ib.on small{color:inherit}
+#app.port #lst{grid-column:1/-1}
+/* yatayda goruntunun disindaki siyah seritte, centigin olmadigi tarafta */
+#app.land #ltb{right:10px;top:50%;transform:translateY(-50%);gap:6px;justify-items:center}
+#app.land.nr #ltb{right:auto;left:10px}
+#app.land #ltb .ib{width:48px;height:48px;background:var(--glass)}
+#app.land #lst{width:52px}
+/* ekran modunda yazma */
+#app.screen #tbar{position:absolute;z-index:7}
+#app.screen.port #tbar{left:10px;right:10px;top:calc(var(--st) + 8px)}
+#app.screen.port.typing #vbox{top:calc(var(--st) + 60px)}
+#app.screen.land #tbar{left:calc(var(--sl) + 8px);right:calc(var(--sr) + 8px);top:8px;justify-content:space-between;pointer-events:none}
+#app.screen.land #tbar>*{pointer-events:auto}
+#app.screen.land #tw{flex:0 1 32%}
+#skeys{position:absolute;left:0;right:0;bottom:0;gap:6px;z-index:7;background:var(--bg);padding:6px calc(var(--sr) + 8px) 6px calc(var(--sl) + 8px)}
 #app.land #skeys{grid-template-columns:repeat(12,minmax(0,1fr))}
 #app.port #skeys{grid-template-columns:repeat(6,minmax(0,1fr))}
-#skeys .k{height:38px}
-#rot{position:absolute;left:50%;top:calc(env(safe-area-inset-top) + 14px);transform:translateX(-50%);z-index:8;display:flex;
-  align-items:center;gap:8px;padding:9px 15px;border-radius:999px;background:rgba(28,28,32,.82);font-size:13px;font-weight:600;
-  backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);pointer-events:none;opacity:0;transition:opacity .4s;white-space:nowrap}
-#rot.on{opacity:1}
-#rot svg{width:18px;height:18px}
+#skeys .k{height:42px}
+#app.screen.kbo.land #vbox{bottom:54px}
+#app.screen.kbo.port #vbox{bottom:102px}
 
-/* alt sayfalar */
-#scrim{position:absolute;inset:0;background:rgba(0,0,0,.45);opacity:0;pointer-events:none;transition:opacity .25s;z-index:20}
+/* ---- alt sayfalar ---- */
+#scrim{position:absolute;inset:0;background:rgba(10,12,11,.6);opacity:0;pointer-events:none;transition:opacity .22s;z-index:20}
 #scrim.on{opacity:1;pointer-events:auto}
-.sheet{position:absolute;left:0;right:0;bottom:0;margin:0 auto;width:min(620px,100%);max-height:80%;overflow-y:auto;
-  -webkit-overflow-scrolling:touch;overscroll-behavior:contain;z-index:21;
-  background:rgba(26,26,30,.94);backdrop-filter:blur(24px) saturate(1.4);-webkit-backdrop-filter:blur(24px) saturate(1.4);
-  border-radius:22px 22px 0 0;border-top:1px solid var(--line);
-  padding:6px 16px calc(env(safe-area-inset-bottom) + 18px);transform:translateY(105%);
-  transition:transform .3s cubic-bezier(.2,.85,.25,1);visibility:hidden}
-.sheet.open{transform:none;visibility:visible}
-.grab{display:flex;justify-content:center;padding:6px 0 4px}
-.grab::before{content:'';width:38px;height:5px;border-radius:3px;background:#48484f}
-.sh-h{display:flex;align-items:center;justify-content:space-between;margin:4px 2px 6px}
-.sh-h h2{margin:0;font-size:19px;font-weight:700}
-.sec{font-size:12px;font-weight:600;color:var(--tx2);text-transform:uppercase;letter-spacing:.06em;margin:16px 4px 8px}
-.tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
-.tile{background:var(--s2);border-radius:14px;padding:10px 8px;min-height:56px;display:flex;flex-direction:column;align-items:center;
-  justify-content:center;gap:3px;text-align:center;transition:transform .08s,background .12s}
-.tile b{font-size:13px;font-weight:600;color:var(--tx)}
-.tile small{font-size:11px;color:var(--tx2)}
-.tile.on{background:var(--ac);transform:scale(.96)}
-.tile.on small{color:#dfe9ff}
-.mini{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px}
-.mini .tile{min-height:40px;padding:6px 2px}
-.group{background:var(--s2);border-radius:14px;overflow:hidden}
-.row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 14px;min-height:48px}
-.row+.row{border-top:1px solid var(--line)}
-.row.col{flex-direction:column;align-items:stretch;gap:8px}
+.sheet{position:absolute;left:0;right:0;bottom:0;margin:0 auto;width:min(640px,100%);max-height:82%;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;
+  z-index:21;background:var(--s1);border-radius:var(--r3) var(--r3) 0 0;padding:0 16px calc(var(--sb) + 20px);transform:translateY(105%);
+  transition:transform .26s cubic-bezier(.2,.85,.25,1),visibility 0s .26s;visibility:hidden}
+.sheet.open{transform:none;visibility:visible;transition-delay:0s}
+#app.land .sheet{max-height:94%}
+.sh-h{position:sticky;top:0;z-index:2;background:var(--s1);margin:0 -4px;padding:0 4px 6px;display:grid;grid-template-columns:1fr auto;align-items:center}
+.grab{grid-column:1/-1;display:grid;place-items:center;height:24px}
+.grab::before{content:'';width:40px;height:4px;border-radius:4px;background:var(--s3)}
+.sh-h h2{margin:0;font-size:22px;font-weight:600}
+.sh-h .ib{background:var(--s2)}
+.sec{color:var(--tx2);font-weight:600;margin:20px 2px 8px}
+.tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+.tile{border-radius:var(--r1);padding:10px 6px;min-height:62px;align-content:center;gap:3px;text-align:center;line-height:1.25}
+.tile b{font-weight:600}
+.tile small{font-size:12px;font-weight:500;color:var(--tx2)}
+.tile small svg{width:18px;height:18px}
+.tiles .tile:last-child:nth-child(3n+1){grid-column:1/-1}
+.mini{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}   /* F1-F4, F5-F8, F9-F12: klavyedeki gibi */
+.mini .tile{min-height:44px;padding:4px 0}
+.sh-h+.group{margin-top:8px}
+.group{background:var(--s2);border-radius:var(--r2);padding:4px 14px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0;min-height:52px}
+.row+.row{border-top:1px solid rgba(232,230,223,.07)}
+.row.col{flex-direction:column;align-items:stretch;gap:4px}
 .row.col>span{display:flex;justify-content:space-between}
-.row>span{font-size:15px}
-.row b{color:var(--tx2);font-weight:500;font-variant-numeric:tabular-nums}
-.row .seg{background:var(--s1);flex:none}
-.row .seg button{height:30px;padding:0 10px}
-input[type=range]{width:100%;accent-color:var(--ac);margin:0}
-.sw{appearance:none;-webkit-appearance:none;width:51px;height:31px;border-radius:99px;background:var(--s3);position:relative;
-  transition:background .2s;flex:none;margin:0;cursor:pointer}
-.sw::after{content:'';position:absolute;top:2px;left:2px;width:27px;height:27px;border-radius:50%;background:#fff;
-  transition:transform .22s cubic-bezier(.3,1.3,.5,1);box-shadow:0 2px 5px rgba(0,0,0,.35)}
-.sw:checked{background:var(--ok)}
-.sw:checked::after{transform:translateX(20px)}
-textarea{width:100%;min-height:76px;resize:none;border:0;border-radius:14px;background:var(--s2);color:var(--tx);
-  font:16px/1.35 -apple-system,system-ui,sans-serif;padding:12px;outline:none}
+.row>span{font-size:16px}
+.row b{color:var(--tx2);font-size:14px;font-weight:500;font-variant-numeric:tabular-nums}
+.row .seg{flex:none;border-radius:var(--r1);padding:3px;grid-auto-columns:auto}
+.row .seg button{border-radius:9px;height:36px;min-width:44px}
+input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:36px;margin:0;background:none;outline:none}
+input[type=range]::-webkit-slider-runnable-track{height:6px;border-radius:6px;background:linear-gradient(90deg,var(--ac) var(--f,50%),var(--track) var(--f,50%))}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:26px;height:26px;margin-top:-10px;border-radius:50%;background:var(--tx)}
+.sw{appearance:none;-webkit-appearance:none;width:52px;height:32px;border-radius:32px;background:var(--s3);position:relative;transition:background-color .2s;flex:none;margin:0;cursor:pointer}
+.sw::after{content:'';position:absolute;top:4px;left:4px;width:24px;height:24px;border-radius:50%;background:var(--tx2);transition:transform .2s cubic-bezier(.3,.8,.3,1),background-color .2s}
+.sw:checked{background:var(--ac)}
+.sw:checked::after{transform:translateX(20px);background:var(--ink)}
+textarea{width:100%;min-height:80px;resize:none;border:0;border-radius:var(--r2);background:var(--s2);color:var(--tx);caret-color:var(--ac);font:500 16px/1.35 var(--font);padding:12px 14px;outline:none}
+::placeholder{color:var(--tx3);opacity:1}
 .sendrow{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:8px}
-.sendrow label{display:flex;align-items:center;gap:10px;font-size:14px;color:var(--tx2)}
-.pbtn{height:40px;padding:0 18px;border-radius:12px;background:var(--ac);color:#fff;font-weight:600;display:flex;align-items:center;gap:6px}
-.pbtn svg{width:18px;height:18px}
-.foot{font-size:12px;color:var(--tx2);margin:14px 4px 0;line-height:1.5}
-#txt{position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;border:0;padding:0;font-size:16px;caret-color:transparent}
-/* yazma cubugu: klavye acikken gorunur; duzeltilen metin ve ac/kapa dugmesi */
-#tbar{display:none;grid-area:video;align-items:center;gap:8px;height:40px;min-width:0}
-#app.typing #tbar{display:flex}
-#tw{position:relative;flex:1;min-width:0;height:40px;border-radius:12px;background:var(--s2);border:1px solid var(--line);overflow:hidden}
-#txc{width:100%;height:100%;border:0;border-radius:0;background:none;color:var(--tx);font:16px/1.25 -apple-system,system-ui,sans-serif;
-  padding:0 10px 0 6px;margin:0;outline:none;-webkit-appearance:none;appearance:none}
-#tw span{position:absolute;left:14px;right:8px;top:0;line-height:38px;font-size:13px;color:var(--tx2);pointer-events:none;
-  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#tph1.has,#app.corr #tph0,#app:not(.corr) #tph1,#app:not(.corr) #txc{display:none}
-#acb{flex:none;height:40px;padding:0 12px;border-radius:12px;background:var(--s2);border:1px solid var(--line);color:var(--tx2);
-  font-size:13px;font-weight:600;display:flex;align-items:center;gap:7px}
-#acb::before{content:'';width:8px;height:8px;border-radius:50%;background:var(--tx2);opacity:.6}
-#app.corr #acb{color:var(--tx)}
-#app.corr #acb::before{background:var(--ok);opacity:1}
-#app.land:not(.screen) #tbar{grid-area:pad;align-self:start;margin:8px;z-index:4}
-#app.screen #tbar{position:absolute;z-index:7}
-#app.screen.port #tbar{left:10px;right:10px;top:calc(env(safe-area-inset-top) + 8px)}
-#app.screen.port.typing #vbox{top:calc(env(safe-area-inset-top) + 56px)}
-#app.screen.land #tbar{left:50%;top:6px;width:min(400px,58%);transform:translateX(-50%);opacity:.93}
-#app.typing #rot{display:none!important}
-#hapl{position:fixed;left:-200px;top:0;opacity:0;pointer-events:none}
-#inst{position:absolute;left:10px;right:10px;bottom:calc(env(safe-area-inset-bottom) + 10px);z-index:19;display:flex;gap:12px;
-  align-items:center;padding:14px;border-radius:18px;background:rgba(30,30,36,.96);border:1px solid var(--line);
-  box-shadow:0 10px 40px rgba(0,0,0,.5);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px)}
+.sendrow label{display:flex;align-items:center;gap:12px}
+.pbtn{height:48px;padding:0 20px;border-radius:var(--r2);background:var(--ac);color:var(--ink);font-size:16px}
+.foot{font-size:12px;color:var(--tx3);margin:14px 2px 0;line-height:1.5}
+
+/* ---- ana ekrana ekle bilgisi ---- */
+#inst{position:absolute;left:10px;right:10px;bottom:calc(var(--sb) + 10px);z-index:19;display:flex;gap:12px;align-items:center;padding:14px;border-radius:var(--r3);
+  background:var(--s2);box-shadow:0 12px 40px rgba(0,0,0,.45);max-width:560px;margin:0 auto}
 #app.screen #inst{display:none}
-#inst img{width:48px;height:48px;border-radius:12px;flex:none}
-#inst div{flex:1;font-size:13.5px;line-height:1.4;color:var(--tx2)}
-#inst b{color:var(--tx)}
-#inst svg{display:inline;width:15px;height:15px;vertical-align:-2px;color:var(--ac)}
+#inst img{width:48px;height:48px;border-radius:var(--r1);flex:none}
+#inst div{flex:1;line-height:1.45;color:var(--tx2)}
+#inst b{color:var(--tx);font-weight:600}
+#inst svg{display:inline;width:16px;height:16px;vertical-align:-3px;color:var(--ac)}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01s!important;transition-duration:.01s!important}.spin,#dot{animation-duration:1.6s!important}}
 </style>
 </head>
 <body>
 <div id="app" class="port">
   <header id="top">
-    <div id="pill"><span id="dot"></span><span id="ptx">bağlanıyor</span></div>
+    <div id="pill"><span id="dot"></span><span id="ptx"></span></div>
     <div class="seg" id="modeseg">
-      <button data-m="pad"><i data-ic="pad"></i>Touchpad</button>
-      <button data-m="screen"><i data-ic="mon"></i><span data-t>Ekran</span></button>
+      <button data-m="pad">Touchpad</button>
+      <button data-m="player"><span data-t>Oynatıcı</span></button>
+      <button data-m="screen"><span data-t>Ekran</span></button>
     </div>
     <button class="ib" id="gear" aria-label="Ayarlar"><i data-ic="set"></i></button>
   </header>
@@ -2323,9 +2862,10 @@ textarea{width:100%;min-height:76px;resize:none;border:0;border-radius:14px;back
   <div id="tbar">
     <div id="tw">
       <input id="txc" type="text" autocomplete="off" autocorrect="on" autocapitalize="off" spellcheck="true" enterkeyhint="enter">
-      <span id="tph1" data-t>Yaz, PC'ye gider</span><span id="tph0" data-t>Düzeltme kapalı: harfler aynen gider</span>
+      <span id="tph1" data-t>Yaz, PC'ye gider</span><span id="tph0" data-t>Düzeltme kapalı</span>
     </div>
     <button id="acb" aria-label="Otomatik düzeltme"><span data-t>Düzeltme</span></button>
+    <button id="tbx" class="ib" aria-label="Klavyeyi kapat"><i data-ic="kbdx"></i></button>
   </div>
 
   <div id="vbox">
@@ -2337,27 +2877,67 @@ textarea{width:100%;min-height:76px;resize:none;border:0;border-radius:14px;back
   </div>
 
   <div id="keys">
-    <button class="k" data-k="esc">Esc</button>
     <button class="k" data-k="tab">Tab</button>
-    <button class="k" data-k="win"><i data-ic="win"></i></button>
+    <button class="k" data-k="win" aria-label="Windows"><i data-ic="win"></i></button>
     <button class="k" data-mod="ctrl">Ctrl</button>
     <button class="k" data-mod="alt">Alt</button>
-    <button class="k" data-mod="shift"><i data-ic="shift"></i></button>
-    <button class="k" data-k="back" data-r><i data-ic="bksp"></i></button>
-    <button class="k" data-k="enter"><i data-ic="enter"></i></button>
-    <button class="k" data-k="left" data-r><i data-ic="left"></i></button>
-    <button class="k" data-k="up" data-r><i data-ic="up"></i></button>
-    <button class="k" data-k="down" data-r><i data-ic="down"></i></button>
-    <button class="k" data-k="right" data-r><i data-ic="right"></i></button>
-    <button class="k" data-k="vdown" data-r><i data-ic="vdown"></i></button>
-    <button class="k" data-k="vup" data-r><i data-ic="vup"></i></button>
-    <button class="k" data-k="play"><i data-ic="play"></i></button>
-    <button class="k" id="morebtn"><i data-ic="more"></i></button>
+    <button class="k" data-mod="shift" aria-label="Shift"><i data-ic="shift"></i></button>
+    <button class="k" data-k="back" data-r aria-label="Backspace"><i data-ic="bksp"></i></button>
+    <button class="k" data-k="left" data-r aria-label="←"><i data-ic="left"></i></button>
+    <button class="k" data-k="up" data-r aria-label="↑"><i data-ic="up"></i></button>
+    <button class="k" data-k="down" data-r aria-label="↓"><i data-ic="down"></i></button>
+    <button class="k" data-k="right" data-r aria-label="→"><i data-ic="right"></i></button>
+    <button class="k w2" data-k="enter" aria-label="Enter"><i data-ic="enter"></i></button>
   </div>
+
+  <section id="player">
+    <div id="pbg"></div>
+    <div id="pl">
+      <div id="psrc" hidden></div>
+      <div id="pab"><img id="part" alt="" hidden><div id="pno"><i data-ic="note"></i></div></div>
+      <div id="ptt"><div id="pt"></div><div id="pa"></div></div>
+    </div>
+    <div id="pr">
+      <div id="psk">
+        <div class="sl" id="pbar"><div class="fi"></div><div class="do"></div><div id="pbub"></div></div>
+        <div id="ptm"><span id="p0">0:00</span><span id="pend"></span><span id="p1">0:00</span></div>
+      </div>
+      <div id="pct">
+        <button class="pb sm" id="psh" aria-label="Karıştır"><i data-ic="shuf"></i></button>
+        <button class="pb" id="ppv" aria-label="Önceki"><i data-ic="prev"></i></button>
+        <button class="pb j" id="pbk" aria-label="10 saniye geri"><i data-ic="b10"></i><b>10</b></button>
+        <button class="pb" id="pp" aria-label="Oynat / Duraklat"><i data-ic="pl"></i></button>
+        <button class="pb j" id="pfw" aria-label="10 saniye ileri"><i data-ic="f10"></i><b>10</b></button>
+        <button class="pb" id="pnx" aria-label="Sonraki"><i data-ic="next"></i></button>
+        <button class="pb sm" id="prp" aria-label="Tekrarla"><i data-ic="rep"></i></button>
+      </div>
+      <div id="pvl" class="off">
+        <button class="pb" id="pmu" aria-label="Sessiz"><i data-ic="vup"></i></button>
+        <div class="sl" id="pvs"><div class="fi"></div><div class="do"></div></div>
+        <span id="pvn">–</span>
+        <div id="pvd"></div>
+      </div>
+      <div id="pks">
+        <button class="pk" data-pk="f"><i data-ic="full"></i><span data-t>Tam ekran</span></button>
+        <button class="pk" data-pk="c"><i data-ic="cc"></i><span data-t>Altyazı</span></button>
+        <button class="pk" data-pk="esc"><i data-ic="x"></i><span>Esc</span></button>
+        <button class="pk" id="pout"><i data-ic="spk"></i><span data-t>Ses çıkışı</span></button>
+        <button class="pk" id="prt" hidden><b>1×</b><span data-t>Hız</span></button>
+      </div>
+    </div>
+  </section>
 
   <div id="pad">
     <div class="ring" id="pring"></div>
     <div id="hint" data-rich="hint"></div>
+  </div>
+
+  <div id="deck">
+    <button class="k" data-k="esc">Esc</button>
+    <button class="k" data-k="vdown" data-r aria-label="Ses −"><i data-ic="vdown"></i></button>
+    <button class="k" data-k="play" aria-label="Oynat / Duraklat"><i data-ic="play"></i></button>
+    <button class="k" data-k="vup" data-r aria-label="Ses +"><i data-ic="vup"></i></button>
+    <button class="k" id="morebtn" aria-label="Kısayollar"><i data-ic="more"></i></button>
   </div>
 
   <div id="btns">
@@ -2367,12 +2947,12 @@ textarea{width:100%;min-height:76px;resize:none;border:0;border-radius:14px;back
   </div>
 
   <nav id="ltb">
-    <span id="lst">—</span>
-    <button class="ib" data-act="kb" aria-label="Klavye"><i data-ic="kbd"></i></button>
-    <button class="ib" data-act="vs" aria-label="Dokunma şekli"><i data-ic="hand"></i></button>
-    <button class="ib" data-act="more" aria-label="Kısayollar"><i data-ic="more"></i></button>
-    <button class="ib" data-act="set" aria-label="Ayarlar"><i data-ic="set"></i></button>
-    <button class="ib" data-act="pad" aria-label="Touchpad'e dön"><i data-ic="pad"></i></button>
+    <span id="lst"></span>
+    <button class="ib" data-act="kb"><i data-ic="kbd"></i><small data-t>Klavye</small></button>
+    <button class="ib" data-act="vs"><i data-ic="hand"></i><small id="vsl"></small></button>
+    <button class="ib" data-act="more"><i data-ic="more"></i><small data-t>Kısayollar</small></button>
+    <button class="ib" data-act="set"><i data-ic="set"></i><small data-t>Ayarlar</small></button>
+    <button class="ib" data-act="pad"><i data-ic="pad"></i><small>Touchpad</small></button>
   </nav>
 
   <div id="skeys">
@@ -2390,7 +2970,7 @@ textarea{width:100%;min-height:76px;resize:none;border:0;border-radius:14px;back
     <button class="k" id="skb" aria-label="Klavyeyi kapat"><i data-ic="kbdx"></i></button>
   </div>
   <div id="rot"><i data-ic="rot"></i><span data-t>Daha büyük görüntü için telefonu yan çevir</span></div>
-
+  <div id="off"><i></i><b></b><p></p></div>
 
   <div id="scrim"></div>
   <div id="inst" hidden>
@@ -2400,58 +2980,57 @@ textarea{width:100%;min-height:76px;resize:none;border:0;border-radius:14px;back
   </div>
 
   <section class="sheet" id="sh-more">
-    <div class="grab"></div>
-    <div class="sh-h"><h2><span data-t>Kısayollar</span></h2><button class="ib" data-close><i data-ic="x"></i></button></div>
-    <div class="sec"><span data-t>Metin gönder</span></div>
-    <textarea id="ta" data-tp="Buraya yaz (otomatik düzeltme açık), sonra Gönder"></textarea>
+    <div class="sh-h"><div class="grab"></div><h2 data-t>Kısayollar</h2><button class="ib" data-close><i data-ic="x"></i></button></div>
+    <div class="sec" data-t>Metin gönder</div>
+    <textarea id="ta" data-tp="Uzun metni buraya yaz"></textarea>
     <div class="sendrow">
       <label><input type="checkbox" class="sw" id="taEnter"><span data-t>Sonra Enter'a bas</span></label>
-      <button class="pbtn" id="taSend"><i data-ic="send"></i><span data-t>Gönder</span></button>
+      <button class="pbtn" id="taSend" data-t>Gönder</button>
     </div>
-    <div class="sec"><span data-t>Düzen</span></div>
+    <div class="sec" data-t>Düzen</div>
     <div class="tiles">
-      <button class="tile" data-sc="ctrl,c"><b><span data-t>Kopyala</span></b><small>Ctrl+C</small></button>
-      <button class="tile" data-sc="ctrl,v"><b><span data-t>Yapıştır</span></b><small>Ctrl+V</small></button>
-      <button class="tile" data-sc="ctrl,x"><b><span data-t>Kes</span></b><small>Ctrl+X</small></button>
-      <button class="tile" data-sc="ctrl,z"><b><span data-t>Geri al</span></b><small>Ctrl+Z</small></button>
-      <button class="tile" data-sc="ctrl,a"><b><span data-t>Tümünü seç</span></b><small>Ctrl+A</small></button>
-      <button class="tile" data-sc="ctrl,f"><b><span data-t>Bul</span></b><small>Ctrl+F</small></button>
+      <button class="tile" data-sc="ctrl,c"><b data-t>Kopyala</b><small>Ctrl+C</small></button>
+      <button class="tile" data-sc="ctrl,v"><b data-t>Yapıştır</b><small>Ctrl+V</small></button>
+      <button class="tile" data-sc="ctrl,x"><b data-t>Kes</b><small>Ctrl+X</small></button>
+      <button class="tile" data-sc="ctrl,z"><b data-t>Geri al</b><small>Ctrl+Z</small></button>
+      <button class="tile" data-sc="ctrl,a"><b data-t>Tümünü seç</b><small>Ctrl+A</small></button>
+      <button class="tile" data-sc="ctrl,f"><b data-t>Bul</b><small>Ctrl+F</small></button>
     </div>
-    <div class="sec"><span data-t>Pencere</span></div>
+    <div class="sec" data-t>Pencere</div>
     <div class="tiles">
-      <button class="tile" data-sc="win,d"><b><span data-t>Masaüstü</span></b><small>Win+D</small></button>
-      <button class="tile" data-sc="alt,tab"><b><span data-t>Pencere değiştir</span></b><small>Alt+Tab</small></button>
-      <button class="tile" data-sc="win,tab"><b><span data-t>Görev görünümü</span></b><small>Win+Tab</small></button>
-      <button class="tile" data-sc="alt,f4"><b><span data-t>Kapat</span></b><small>Alt+F4</small></button>
-      <button class="tile" data-sc="ctrl+shift,esc"><b><span data-t>Görev Yöneticisi</span></b><small>Ctrl+Shift+Esc</small></button>
-      <button class="tile" data-sc="win,p"><b><span data-t>Ekran yansıt</span></b><small>Win+P</small></button>
-      <button class="tile" data-sc="win,e"><b><span data-t>Dosya Gezgini</span></b><small>Win+E</small></button>
-      <button class="tile" data-sc="win,s"><b><span data-t>Ara</span></b><small>Win+S</small></button>
-      <button class="tile" data-sc="win,up"><b><span data-t>Büyüt</span></b><small>Win+↑</small></button>
+      <button class="tile" data-sc="win,d"><b data-t>Masaüstü</b><small>Win+D</small></button>
+      <button class="tile" data-sc="alt,tab"><b data-t>Pencere değiştir</b><small>Alt+Tab</small></button>
+      <button class="tile" data-sc="win,tab"><b data-t>Görev görünümü</b><small>Win+Tab</small></button>
+      <button class="tile" data-sc="alt,f4"><b data-t>Kapat</b><small>Alt+F4</small></button>
+      <button class="tile" data-sc="ctrl+shift,esc"><b data-t>Görev Yöneticisi</b><small>Ctrl+Shift+Esc</small></button>
+      <button class="tile" data-sc="win,p"><b data-t>Ekranı yansıt</b><small>Win+P</small></button>
+      <button class="tile" data-sc="win,e"><b data-t>Dosya Gezgini</b><small>Win+E</small></button>
+      <button class="tile" data-sc="win,s"><b data-t>Ara</b><small>Win+S</small></button>
+      <button class="tile" data-sc="win,up"><b data-t>Büyüt</b><small>Win+↑</small></button>
     </div>
-    <div class="sec"><span data-t>Tarayıcı</span></div>
+    <div class="sec" data-t>Tarayıcı</div>
     <div class="tiles">
-      <button class="tile" data-sc="alt,left" data-keep><b><span data-t>Geri</span></b><small>Alt+←</small></button>
-      <button class="tile" data-sc="alt,right" data-keep><b><span data-t>İleri</span></b><small>Alt+→</small></button>
-      <button class="tile" data-sc=",f5"><b><span data-t>Yenile</span></b><small>F5</small></button>
-      <button class="tile" data-sc="ctrl,t"><b><span data-t>Yeni sekme</span></b><small>Ctrl+T</small></button>
-      <button class="tile" data-sc="ctrl,w" data-keep><b><span data-t>Sekmeyi kapat</span></b><small>Ctrl+W</small></button>
-      <button class="tile" data-sc="ctrl,l"><b><span data-t>Adres çubuğu</span></b><small>Ctrl+L</small></button>
-      <button class="tile" data-sc="ctrl,add" data-keep><b><span data-t>Yakınlaştır</span></b><small>Ctrl +</small></button>
-      <button class="tile" data-sc="ctrl,sub" data-keep><b><span data-t>Uzaklaştır</span></b><small>Ctrl −</small></button>
-      <button class="tile" data-sc=",f11"><b><span data-t>Tam ekran</span></b><small>F11</small></button>
+      <button class="tile" data-sc="alt,left" data-keep><b data-t>Geri</b><small>Alt+←</small></button>
+      <button class="tile" data-sc="alt,right" data-keep><b data-t>İleri</b><small>Alt+→</small></button>
+      <button class="tile" data-sc=",f5"><b data-t>Yenile</b><small>F5</small></button>
+      <button class="tile" data-sc="ctrl,t"><b data-t>Yeni sekme</b><small>Ctrl+T</small></button>
+      <button class="tile" data-sc="ctrl,w" data-keep><b data-t>Sekmeyi kapat</b><small>Ctrl+W</small></button>
+      <button class="tile" data-sc="ctrl,l"><b data-t>Adres çubuğu</b><small>Ctrl+L</small></button>
+      <button class="tile" data-sc="ctrl,add" data-keep><b data-t>Yakınlaştır</b><small>Ctrl +</small></button>
+      <button class="tile" data-sc="ctrl,sub" data-keep><b data-t>Uzaklaştır</b><small>Ctrl −</small></button>
+      <button class="tile" data-sc=",f11"><b data-t>Tam ekran</b><small>F11</small></button>
     </div>
-    <div class="sec"><span data-t>Medya</span></div>
+    <div class="sec" data-t>Medya</div>
     <div class="tiles">
-      <button class="tile" data-sc=",prev" data-keep><b><span data-t>Önceki</span></b><small>⏮</small></button>
-      <button class="tile" data-sc=",play" data-keep><b><span data-t>Oynat / Duraklat</span></b><small>⏯</small></button>
-      <button class="tile" data-sc=",next" data-keep><b><span data-t>Sonraki</span></b><small>⏭</small></button>
-      <button class="tile" data-sc=",mute" data-keep><b><span data-t>Sessiz</span></b><small>🔇</small></button>
-      <button class="tile" data-sc=",vdown" data-keep><b><span data-t>Ses −</span></b><small>🔉</small></button>
-      <button class="tile" data-sc=",vup" data-keep><b><span data-t>Ses +</span></b><small>🔊</small></button>
-      <button class="tile" data-sc="win+ctrl,v"><b><span data-t>Ses çıkışı</span></b><small>Win+Ctrl+V</small></button>
+      <button class="tile" data-sc=",prev" data-keep><b data-t>Önceki</b><small><i data-ic="prev"></i></small></button>
+      <button class="tile" data-sc=",play" data-keep><b data-t>Oynat / Duraklat</b><small><i data-ic="play"></i></small></button>
+      <button class="tile" data-sc=",next" data-keep><b data-t>Sonraki</b><small><i data-ic="next"></i></small></button>
+      <button class="tile" data-sc=",mute" data-keep><b data-t>Sessiz</b><small><i data-ic="mut"></i></small></button>
+      <button class="tile" data-sc=",vdown" data-keep><b data-t>Ses −</b><small><i data-ic="vdown"></i></small></button>
+      <button class="tile" data-sc=",vup" data-keep><b data-t>Ses +</b><small><i data-ic="vup"></i></small></button>
+      <button class="tile" data-sc="win+ctrl,v"><b data-t>Ses çıkışı</b><small>Win+Ctrl+V</small></button>
     </div>
-    <div class="sec"><span data-t>Tuşlar</span></div>
+    <div class="sec" data-t>Tuşlar</div>
     <div class="mini">
       <button class="tile" data-sc=",f1" data-keep><b>F1</b></button><button class="tile" data-sc=",f2" data-keep><b>F2</b></button>
       <button class="tile" data-sc=",f3" data-keep><b>F3</b></button><button class="tile" data-sc=",f4" data-keep><b>F4</b></button>
@@ -2461,33 +3040,33 @@ textarea{width:100%;min-height:76px;resize:none;border:0;border-radius:14px;back
       <button class="tile" data-sc=",f11" data-keep><b>F11</b></button><button class="tile" data-sc=",f12" data-keep><b>F12</b></button>
       <button class="tile" data-sc=",del" data-keep><b>Del</b></button><button class="tile" data-sc=",home" data-keep><b>Home</b></button>
       <button class="tile" data-sc=",end" data-keep><b>End</b></button><button class="tile" data-sc=",pgup" data-keep><b>PgUp</b></button>
-      <button class="tile" data-sc=",pgdn" data-keep><b>PgDn</b></button><button class="tile" data-sc=",space" data-keep><b><span data-t>Boşluk</span></b></button>
+      <button class="tile" data-sc=",pgdn" data-keep><b>PgDn</b></button><button class="tile" data-sc=",space" data-keep><b data-t>Boşluk</b></button>
       <button class="tile" data-sc=",ins" data-keep><b>Ins</b></button><button class="tile" data-sc=",prtsc" data-keep><b>PrtSc</b></button>
     </div>
   </section>
 
   <section class="sheet" id="sh-set">
-    <div class="grab"></div>
-    <div class="sh-h"><h2><span data-t>Ayarlar</span></h2><button class="ib" data-close><i data-ic="x"></i></button></div>
-    <div class="group" style="margin-top:6px"><div class="row"><span>Dil · Language</span>
+    <div class="sh-h"><div class="grab"></div><h2 data-t>Ayarlar</h2><button class="ib" data-close><i data-ic="x"></i></button></div>
+    <div class="group"><div class="row"><span>Dil · Language</span>
       <div class="seg" id="sg-lang"><button data-v="tr">Türkçe</button><button data-v="en">English</button></div></div></div>
-    <div class="sec"><span data-t>Canlı ekran</span></div>
+    <div class="sec" data-t>Ekran</div>
     <div class="group">
-      <div class="row"><span><span data-t>Görüntü</span></span>
-        <div class="seg" id="sg-q"><button data-v="0"><span data-t>Akıcı</span></button><button data-v="1"><span data-t>Dengeli</span></button><button data-v="2"><span data-t>Net</span></button></div></div>
-      <div class="row" id="row-mon"><span><span data-t>Monitör</span></span><div class="seg" id="sg-mon"></div></div>
-      <div class="row"><span><span data-t>Ekrana dokununca</span></span>
-        <div class="seg" id="sg-vs"><button data-v="direct"><span data-t>Dokunmatik</span></button><button data-v="pointer"><span data-t>İmleç</span></button></div></div>
+      <div class="row"><span data-t>Kalite</span>
+        <div class="seg" id="sg-q"><button data-v="0" data-t>Akıcı</button><button data-v="1" data-t>Dengeli</button><button data-v="2" data-t>Net</button></div></div>
+      <div class="row" id="row-mon"><span data-t>Monitör</span><div class="seg" id="sg-mon"></div></div>
+      <div class="row"><span data-t>Dokunuş</span>
+        <div class="seg" id="sg-vs"><button data-v="direct" data-t>Dokunmatik</button><button data-v="pointer" data-t>İmleç</button></div></div>
     </div>
-    <div class="sec"><span data-t>Dokunma</span></div>
+    <div class="sec" data-t>İmleç ve kaydırma</div>
     <div class="group">
-      <label class="row col"><span><span data-t>İmleç hızı </span><b id="v-sens"></b></span><input type="range" id="sens" min="0.5" max="5" step="0.1"></label>
-      <label class="row col"><span><span data-t>Kaydırma hızı </span><b id="v-scr"></b></span><input type="range" id="scr" min="1" max="12" step="0.5"></label>
-      <label class="row"><span><span data-t>Doğal kaydırma (telefondaki gibi)</span></span><input type="checkbox" class="sw" id="nat"></label>
-      <label class="row"><span><span data-t>Kaydırma kayarak dursun</span></span><input type="checkbox" class="sw" id="ine"></label>
-      <label class="row"><span><span data-t>Titreşim</span></span><input type="checkbox" class="sw" id="hap"></label>
+      <label class="row col"><span><span data-t>İmleç hızı</span><b id="v-sens"></b></span><input type="range" id="sens" min="0.5" max="5" step="0.1"></label>
+      <label class="row col"><span><span data-t>Kaydırma hızı</span><b id="v-scr"></b></span><input type="range" id="scr" min="1" max="12" step="0.5"></label>
+      <label class="row"><span data-t>Doğal kaydırma</span><input type="checkbox" class="sw" id="nat"></label>
+      <label class="row"><span data-t>Kaydırma yumuşak dursun</span><input type="checkbox" class="sw" id="ine"></label>
+      <label class="row"><span data-t>Titreşim</span><input type="checkbox" class="sw" id="hap"></label>
     </div>
     <p class="foot" id="foot"></p>
+    <p class="foot" id="faddr"></p>
   </section>
 </div>
 <input id="txt" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-hidden="true">
@@ -2509,54 +3088,63 @@ const kbActive = () => document.activeElement === txt || document.activeElement 
 if (S.lang !== 'tr' && S.lang !== 'en') S.lang = /^tr/i.test(navigator.language || '') ? 'tr' : 'en';
 /* ---------- dil / language ---------- */
 const EN = {
-  'Sol': 'Left', 'Sağ': 'Right', 'Daha büyük görüntü için telefonu yan çevir': 'Rotate your phone for a bigger view',
-  'Kısayollar': 'Shortcuts', 'Metin gönder': 'Send text', "Sonra Enter'a bas": 'Press Enter after', 'Gönder': 'Send',
+  'Oynatıcı': 'Player', 'Ekran': 'Screen', 'Sol': 'Left', 'Sağ': 'Right', 'Klavye': 'Keyboard', 'Ayarlar': 'Settings',
+  'Bağlanıyor…': 'Connecting…', "PC'ye ulaşılamıyor": "Can't reach the PC",
+  "PC açık, PC Remote çalışıyor ve telefon aynı Wi‑Fi'da olmalı. Kendisi yeniden dener.": 'The PC has to be on with PC Remote running, and the phone on the same Wi‑Fi. It keeps retrying.',
+  'yok': 'off', 'Görüntü bekleniyor…': 'Waiting for the picture…', 'Daha büyük görüntü için telefonu yan çevir': 'Rotate the phone for a bigger picture',
+  "Yaz, PC'ye gider": 'Type, it goes to the PC', 'Düzeltme': 'Autocorrect', 'Düzeltme kapalı': 'Autocorrect off',
+  'Kısayollar': 'Shortcuts', 'Metin gönder': 'Send text', 'Uzun metni buraya yaz': 'Type longer text here',
+  "Sonra Enter'a bas": 'Then press Enter', 'Gönder': 'Send',
   'Düzen': 'Edit', 'Kopyala': 'Copy', 'Yapıştır': 'Paste', 'Kes': 'Cut', 'Geri al': 'Undo', 'Tümünü seç': 'Select all', 'Bul': 'Find',
   'Pencere': 'Window', 'Masaüstü': 'Desktop', 'Pencere değiştir': 'Switch window', 'Görev görünümü': 'Task view', 'Kapat': 'Close',
-  'Görev Yöneticisi': 'Task Manager', 'Ekran yansıt': 'Project screen', 'Dosya Gezgini': 'File Explorer', 'Ara': 'Search',
-  'Büyüt': 'Maximize', 'Tarayıcı': 'Browser', 'Geri': 'Back', 'İleri': 'Forward', 'Yenile': 'Reload', 'Yeni sekme': 'New tab',
-  'Sekmeyi kapat': 'Close tab', 'Adres çubuğu': 'Address bar', 'Yakınlaştır': 'Zoom in', 'Uzaklaştır': 'Zoom out',
-  'Tam ekran': 'Fullscreen', 'Medya': 'Media', 'Önceki': 'Previous', 'Oynat / Duraklat': 'Play / Pause', 'Sonraki': 'Next',
-  'Sessiz': 'Mute', 'Ses çıkışı': 'Sound output', 'Ses −': 'Volume −', 'Ses +': 'Volume +', 'Tuşlar': 'Keys', 'Boşluk': 'Space', 'Ayarlar': 'Settings',
-  'Canlı ekran': 'Live screen', 'Görüntü': 'Quality', 'Akıcı': 'Smooth', 'Dengeli': 'Balanced', 'Net': 'Sharp',
-  'Monitör': 'Monitor', 'Ekrana dokununca': 'Touching the screen', 'Dokunmatik': 'Touch', 'İmleç': 'Pointer', 'Dokunma': 'Touch input',
-  'İmleç hızı': 'Pointer speed', 'Kaydırma hızı': 'Scroll speed', 'Doğal kaydırma (telefondaki gibi)': 'Natural scrolling (like a phone)',
-  'Kaydırma kayarak dursun': 'Scroll momentum', 'Titreşim': 'Haptics', 'Ekran': 'Screen',
-  'Buraya yaz (otomatik düzeltme açık), sonra Gönder': 'Type here (autocorrect on), then Send',
-  "Yaz, PC'ye gider": 'Type, it goes to the PC', 'Düzeltme kapalı: harfler aynen gider': 'Autocorrect off: sent as typed', 'Düzeltme': 'Autocorrect',
-  'bağlantı yok': 'disconnected', 'yok': 'off', "PC'ye yeniden bağlanılıyor…": 'Reconnecting to PC…',
-  'Görüntü bekleniyor…': 'Waiting for picture…', ' (ana)': ' (main)', 'Monitör ': 'Monitor ', ' · Yakalama: ': ' · Capture: '
+  'Görev Yöneticisi': 'Task Manager', 'Ekranı yansıt': 'Project', 'Dosya Gezgini': 'File Explorer', 'Ara': 'Search', 'Büyüt': 'Maximize',
+  'Tarayıcı': 'Browser', 'Geri': 'Back', 'İleri': 'Forward', 'Yenile': 'Reload', 'Yeni sekme': 'New tab', 'Sekmeyi kapat': 'Close tab',
+  'Adres çubuğu': 'Address bar', 'Yakınlaştır': 'Zoom in', 'Uzaklaştır': 'Zoom out', 'Tam ekran': 'Full screen',
+  'Medya': 'Media', 'Önceki': 'Previous', 'Oynat / Duraklat': 'Play / Pause', 'Sonraki': 'Next', 'Sessiz': 'Mute', 'Ses çıkışı': 'Output',
+  'Ses −': 'Volume −', 'Ses +': 'Volume +', 'Tuşlar': 'Keys', 'Boşluk': 'Space',
+  'Kalite': 'Quality', 'Akıcı': 'Smooth', 'Dengeli': 'Balanced', 'Net': 'Sharp', 'Monitör': 'Monitor', 'Dokunuş': 'Touch mode',
+  'Dokunmatik': 'Touch', 'İmleç': 'Pointer', 'İmleç ve kaydırma': 'Pointer and scrolling', 'İmleç hızı': 'Pointer speed', 'Kaydırma hızı': 'Scroll speed',
+  'Doğal kaydırma': 'Natural scrolling', 'Kaydırma yumuşak dursun': 'Momentum scrolling', 'Titreşim': 'Haptics',
+  'Altyazı': 'Subtitles', 'Hız': 'Speed', 'Bitiş ': 'Ends ', 'Şu an bir şey çalmıyor': 'Nothing is playing',
+  "PC'de bir video ya da müzik başlat, burada çıkar.": 'Start a video or music on the PC and it shows up here.',
+  "PC'de ek paket kurulu değil. PC Remote penceresindeki Oynatıcı satırına bak.": 'An extra package is missing on the PC. See the Player row in the PC Remote window.',
+  'Karıştır': 'Shuffle', 'Tekrarla': 'Repeat', '10 saniye geri': 'Back 10 seconds', '10 saniye ileri': 'Forward 10 seconds',
+  'Klavyeyi kapat': 'Close keyboard', 'Otomatik düzeltme': 'Autocorrect',
+  'Adres: ': 'Address: ', ' (kalıcı)': ' (permanent)', ' (değişebilir)': ' (may change)', ' (ana)': ' (main)', 'Monitör ': 'Monitor ', ' · Yakalama: ': ' · Capture: '
 };
+const LG = rows => '<div class="lg">' + rows.map(x => '<b>' + x[0] + '</b><span>' + x[1] + '</span>').join('') + '</div>';   // hareket -> ne yapar
 const RICH = {
-  hint: ['<b>Kaydır</b> imleç · <b>Dokun</b> tık · <b>Basılı tut</b> sağ tık<br><b>Tut + kaydır</b> sürükle · <b>2 parmak</b> kaydırma · <b>2 parmak dokun</b> sağ tık',
-         '<b>Slide</b> move · <b>Tap</b> click · <b>Hold</b> right-click<br><b>Hold + slide</b> drag · <b>2 fingers</b> scroll · <b>2-finger tap</b> right-click'],
-  inst: ['<b>Adres çubuğundan kurtul:</b> aşağıdaki Paylaş ' + '%S' + ' düğmesine bas → <b>Add to Home Screen</b> → <b>Add</b>. Sonra ana ekrandaki PC Remote ikonundan aç: tam ekran açılır.',
-         '<b>Get rid of the address bar:</b> tap the Share ' + '%S' + ' button below → <b>Add to Home Screen</b> → <b>Add</b>. Then open PC Remote from your home screen: it runs full screen.'],
-  needpkg: ["<b>Canlı ekran için PC'de ek paket lazım.</b>PC'deki PC Remote penceresinde Canlı ekran satırındaki <b>Kur</b>'a bas.",
-            '<b>Live screen needs extra packages on the PC.</b>In the PC Remote window, press <b>Install</b> on the Live screen row.'],
-  hdirect: ['<b>Dokun:</b> tıklar · <b>Kaydır:</b> sayfayı kaydırır<br><b>Basılı tut:</b> sağ tık · <b>İki parmakla dokun:</b> sağ tık<br><b>İki parmak aç/kapa:</b> yakınlaştır, sonra iki parmakla gezin',
-            '<b>Tap:</b> click · <b>Slide:</b> scroll the page<br><b>Hold:</b> right-click · <b>Two-finger tap:</b> right-click<br><b>Pinch:</b> zoom, then move around with two fingers'],
-  hpointer: ['<b>Kaydır:</b> imleci oynatır · <b>Dokun:</b> tıklar<br><b>İki parmak:</b> kaydırır · <b>Aç/kapa:</b> yakınlaştırır<br><b>Basılı tut + kaydır:</b> sürükle-bırak',
-             '<b>Slide:</b> move the pointer · <b>Tap:</b> click<br><b>Two fingers:</b> scroll · <b>Pinch:</b> zoom<br><b>Hold + slide:</b> drag and drop'],
-  vsdirect: ['<b>Dokunmatik</b><br>Dokunduğun yer tıklanır', '<b>Touch</b><br>Where you tap gets clicked'],
+  hint: [LG([['Kaydır', 'imleç'], ['Dokun', 'tık'], ['Basılı tut', 'sağ tık'], ['Tut, sonra kaydır', 'sürükle'], ['İki parmakla kaydır', 'sayfa'], ['İki parmakla dokun', 'sağ tık']]),
+         LG([['Slide', 'pointer'], ['Tap', 'click'], ['Hold', 'right-click'], ['Hold, then slide', 'drag'], ['Slide two fingers', 'scroll'], ['Tap two fingers', 'right-click']])],
+  hdirect: [LG([['Dokun', 'tık'], ['Kaydır', 'sayfa'], ['Basılı tut', 'sağ tık'], ['İki parmakla dokun', 'sağ tık'], ['İki parmakla aç', 'yakınlaştır'], ['İki parmakla kaydır', 'gezin']]),
+            LG([['Tap', 'click'], ['Slide', 'scroll'], ['Hold', 'right-click'], ['Tap two fingers', 'right-click'], ['Pinch', 'zoom'], ['Slide two fingers', 'move around']])],
+  hpointer: [LG([['Kaydır', 'imleç'], ['Dokun', 'tık'], ['Tut, sonra kaydır', 'sürükle'], ['İki parmakla kaydır', 'sayfa'], ['İki parmakla aç', 'yakınlaştır']]),
+             LG([['Slide', 'pointer'], ['Tap', 'click'], ['Hold, then slide', 'drag'], ['Slide two fingers', 'scroll'], ['Pinch', 'zoom']])],
+  inst: ['<b>Tam ekran kullan.</b> Paylaş %S düğmesine bas, <b>Add to Home Screen</b> de, sonra ana ekrandaki PC Remote ikonundan aç.',
+         '<b>Use it full screen.</b> Tap Share %S, choose <b>Add to Home Screen</b>, then open PC Remote from your home screen.'],
+  needpkg: ["<b>PC'de ek paket kurulu değil</b><br>PC Remote penceresindeki Ekran satırında <b>Kur</b> düğmesine bas.",
+            '<b>An extra package is missing on the PC</b><br>In the PC Remote window, press <b>Install</b> on the Screen row.'],
+  perm: ["<b>Kalıcı adres hazır.</b> Modem PC'nin adresini değiştirirse bu kısayol açılmaz. PC'deki QR'ı bir kez daha okut, yeni kısayol ekle, bunu sil.",
+         "<b>Permanent address ready.</b> This shortcut stops working if the router changes the PC's address. Scan the QR on the PC again, add a new shortcut and delete this one."],
+  vsdirect: ['<b>Dokunmatik</b><br>Dokunduğun yer tıklanır', '<b>Touch</b><br>Clicks where you tap'],
   vspointer: ['<b>İmleç</b><br>Ekran touchpad gibi çalışır', '<b>Pointer</b><br>The screen works like a touchpad']
 };
 const SHARE_SVG = '<svg viewBox="0 0 24 24"><path d="M12 15V3M7.5 7.5 12 3l4.5 4.5M5 11v8a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-8"/></svg>';
 const t = k => (S.lang === 'en' ? (EN[k] !== undefined ? EN[k] : (EN[k.trim()] !== undefined ? EN[k.trim()] + (k.endsWith(' ') ? ' ' : '') : k)) : k);
 const R = k => RICH[k][S.lang === 'en' ? 1 : 0].replace('%S', SHARE_SVG);
 $$('[data-t]').forEach(el => { el.dataset.t = el.textContent; });
+$$('[aria-label]').forEach(el => { el.dataset.a = el.getAttribute('aria-label'); });
 function applyLang() {
   document.documentElement.lang = S.lang;
   $$('[data-t]').forEach(el => { el.textContent = t(el.dataset.t); });
   $$('[data-rich]').forEach(el => { el.innerHTML = R(el.dataset.rich); });
   $$('[data-tp]').forEach(el => { el.placeholder = t(el.dataset.tp); });
+  $$('[data-a]').forEach(el => { el.setAttribute('aria-label', t(el.dataset.a)); });
 }
-
 
 /* ---------- ikonlar ---------- */
 const IC = {
   pad: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 15h18M12 15v5"/>',
-  mon: '<rect x="2.5" y="4" width="19" height="12.5" rx="2"/><path d="M8 20.5h8M12 16.5v4"/>',
   set: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/>',
   kbd: '<rect x="2" y="5.5" width="20" height="13" rx="2.5"/><path d="M6 9.5h.01M9.5 9.5h.01M13 9.5h.01M16.5 9.5h.01M6 12.5h.01M18 12.5h.01M9.5 12.5h5M7.5 15.5h9"/>',
   more: '<circle cx="5.5" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="18.5" cy="12" r="1.6" fill="currentColor" stroke="none"/>',
@@ -2568,11 +3156,21 @@ const IC = {
   up: '<path d="M12 19V5M6 11l6-6 6 6"/>', down: '<path d="M12 5v14M6 13l6 6 6-6"/>',
   vdown: '<path d="M11 5L6.5 9H3v6h3.5l4.5 4z"/><path d="M15.5 9.5a3.5 3.5 0 0 1 0 5"/>',
   vup: '<path d="M11 5L6.5 9H3v6h3.5l4.5 4z"/><path d="M15.5 9.5a3.5 3.5 0 0 1 0 5M18.5 6.5a7.8 7.8 0 0 1 0 11"/>',
+  pl: '<path d="M8 5.5l10.5 6.5L8 18.5z" fill="currentColor"/>', pa: '<path d="M8 5.5v13M16 5.5v13" stroke-width="3.4"/>',
+  prev: '<path d="M18 6l-8.5 6 8.5 6z" fill="currentColor"/><path d="M6 6v12"/>', next: '<path d="M6 6l8.5 6L6 18z" fill="currentColor"/><path d="M18 6v12"/>',
+  note: '<path d="M9 18V5.5l11-2V16"/><circle cx="6.2" cy="18" r="2.8"/><circle cx="17.2" cy="16" r="2.8"/>',
+  shuf: '<path d="M3 7h3.5c5 0 6 10 11 10H21M3 17h3.5c1.8 0 3-1.200 4-2.900M13.500 9.900C14.500 8.200 15.700 7 17.500 7H21M18 4l3 3-3 3M18 14l3 3-3 3"/>',
+  rep: '<path d="M17 2.500l3.500 3.500L17 9.500M3.500 11.500V9.500A3.500 3.500 0 0 1 7 6h13.500M7 21.500L3.500 18 7 14.500M20.500 12.500v2A3.500 3.500 0 0 1 17 18H3.500"/>',
+  b10: '<path d="M8.200 4.200A9 9 0 1 1 3 12.500M9.500 1.500L7 4.500l3 2.600"/>', f10: '<path d="M15.800 4.200A9 9 0 1 0 21 12.500M14.500 1.500l2.500 3-3 2.600"/>',
+  full: '<path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4"/>',
+  cc: '<rect x="2.500" y="5" width="19" height="14" rx="3"/><path d="M10.500 10.500a2.200 2.200 0 1 0 0 3M17.500 10.500a2.200 2.200 0 1 0 0 3"/>',
+  spk: '<rect x="5" y="2.500" width="14" height="19" rx="3"/><circle cx="12" cy="14.500" r="3.500"/><path d="M12 6.500h.01"/>',
+  mut: '<path d="M11 5L6.500 9H3v6h3.500l4.500 4zM16 9.500l5 5M21 9.500l-5 5"/>',
   play: '<path d="M4 5.5l8 6.5-8 6.5z" fill="currentColor"/><path d="M16 6v12M20 6v12"/>',
   hand: '<path d="M9 11.5V5.2a1.7 1.7 0 0 1 3.4 0V11M12.4 10.5V8.7a1.7 1.7 0 0 1 3.4 0v2.8M15.8 11.2a1.7 1.7 0 0 1 3.4 0v3.3a6.8 6.8 0 0 1-6.8 6.8h-.8a6.8 6.8 0 0 1-5.4-2.7l-2.4-3.2a1.8 1.8 0 0 1 2.8-2.3L9 15"/>',
   ptr: '<path d="M5 3.5l13 7.4-5.6 1.7-2.9 5.9z"/>',
   zoomout: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="M7.5 10.5h6M20 20l-4.6-4.6"/>',
-  x: '<path d="M6 6l12 12M18 6L6 18"/>', send: '<path d="M4 12h15M13 6l6 6-6 6"/>',
+  x: '<path d="M6 6l12 12M18 6L6 18"/>',
   rot: '<rect x="7.5" y="3" width="9" height="15" rx="2" transform="rotate(-90 12 10.5)"/><path d="M5 17.5a8 8 0 0 0 6 3.5M3.5 15.5l1.5 2 2-1.5"/>',
   kbdx: '<rect x="2" y="3.5" width="20" height="11" rx="2.5"/><path d="M6 7.5h.01M10 7.5h.01M14 7.5h.01M18 7.5h.01M8 11h8M9 18.5l3 2.5 3-2.5"/>'
 };
@@ -2589,10 +3187,18 @@ let INFO = { ok: true, mons: [], mon: 0, be: '' };
 const raw = m => { if (ws && ws.readyState === 1) ws.send(m); };
 // tik, dokunma ve tuslar PC'deki yazma yerini degistirebilir: duzeltme takibini sifirla ki yanlis yer silinmesin
 const send = m => { if (/^[cbTkt],/.test(m)) { flushEnter(); resetC(); } raw(m); };
+let offAt = now(), wasOn = false;
 function pill() {
   $('dot').className = online ? 'on' : '';
-  $('ptx').textContent = !online ? t('bağlantı yok') : (S.mode === 'screen' ? fps + ' fps · ' + rtt + ' ms' : rtt + ' ms');
-  $('lst').textContent = online ? fps + ' fps' : t('yok'); $('lst').classList.toggle('off', !online);
+  $('ptx').textContent = online ? rtt + ' ms' : t('yok');
+  $('lst').textContent = online ? fps + ' fps' : '';
+  if (online) wasOn = true; else if (!app.classList.contains('off')) offAt = now();
+  app.classList.toggle('off', !online);
+  if (!online) {
+    const wait = !wasOn && now() - offAt < 4000;
+    $('off').querySelector('b').textContent = t(wait ? 'Bağlanıyor…' : "PC'ye ulaşılamıyor");
+    $('off').querySelector('p').textContent = wait ? '' : t("PC açık, PC Remote çalışıyor ve telefon aynı Wi‑Fi'da olmalı. Kendisi yeniden dener.");
+  }
 }
 function connect() {
   clearTimeout(retry);
@@ -2602,7 +3208,6 @@ function connect() {
   ws = s;
   s.onopen = () => {
     online = true; lastSeen = now(); pill(); resetC();
-    if (S.mode === 'screen' && (cur || bg)) hideMsg();
     send('p,' + now().toFixed(1));
     if (S.mode === 'screen') startStream();
   };
@@ -2615,11 +3220,12 @@ function connect() {
     if (c === 'c') onCursor(d);
     else if (c === 'p') { rtt = Math.round(now() - parseFloat(d.slice(2))); pill(); }
     else if (c === 'i') onInfo(d.slice(2));
+    else if (c === 'M') onMedia(d.slice(2));
+    else if (c === 'A') onVol(d.slice(2));
   };
   s.onclose = () => {
     if (ws !== s) return;
-    ws = null; online = false; pill(); retry = setTimeout(connect, 800);
-    if (S.mode === 'screen') showMsg(t("PC'ye yeniden bağlanılıyor…"), false, true);
+    ws = null; online = false; hideMsg(); pill(); retry = setTimeout(connect, 800);
   };
 }
 setInterval(() => {
@@ -2780,7 +3386,8 @@ function hideMsg() { $('vmsg').hidden = true; vmsgHint = false; }
 function onInfo(js) {
   try { INFO = JSON.parse(js); } catch (e) { return; }
   S.mon = INFO.mon; save();
-  buildMonitors();
+  checkAddr();
+  buildMonitors(); drawMedia();
   if (S.mode === 'screen' && !INFO.ok)
     showMsg(R('needpkg') + (INFO.why ? '<br><small>(' + INFO.why + ')</small>' : ''));
   layout();
@@ -2811,10 +3418,13 @@ function startStream() {
   if (!cur && !bg) showMsg(t('Görüntü bekleniyor…'), false, true);
 }
 function stopStream() { if (streaming) send('s,0'); streaming = false; dropFrames(); hideMsg(); }
+let swT = 0;
+function tabs() { $$('#modeseg button').forEach((b, i) => { const on = b.dataset.m === S.mode; b.classList.toggle('sel', on); if (on) $('modeseg').style.setProperty('--i', i); }); }
 function setMode(m) {
+  if (m === 'player' && kbActive()) document.activeElement.blur();
   S.mode = m; save();
-  $$('#modeseg button').forEach(b => b.classList.toggle('sel', b.dataset.m === m));
-  closeSheets();
+  tabs(); closeSheets();
+  app.classList.add('sw'); clearTimeout(swT); swT = setTimeout(() => app.classList.remove('sw'), 200);
   layout();
   const de = document.documentElement;
   if (m === 'screen') {
@@ -2856,7 +3466,9 @@ async function wake(on) {
 const mqL = matchMedia('(orientation: landscape)');
 function layout() {
   const land = mqL.matches, scr = S.mode === 'screen';
-  app.classList.toggle('land', land); app.classList.toggle('port', !land); app.classList.toggle('screen', scr);
+  app.classList.toggle('land', land); app.classList.toggle('port', !land); app.classList.toggle('screen', scr); app.classList.toggle('player', S.mode === 'player');
+  app.classList.toggle('nr', window.orientation === -90);   // centik sagda: arac cubugu sola
+  fitArt();
   measure();
   rotHint();
 }
@@ -3091,6 +3703,7 @@ function surface(el, ring, isVideo) {
   el.addEventListener('touchcancel', e => end(e, true), opt);
 }
 surface($('pad'), $('pring'), false);
+$('pad').addEventListener('touchstart', () => $('pad').classList.add('used'), { passive: true });   // yardim yazisi ilk dokunusta cekilir
 surface(vbox, $('vring'), true);
 const zc = $('zchip');
 zc.addEventListener('touchstart', e => e.stopPropagation(), { passive: true });
@@ -3121,7 +3734,7 @@ function hold(el, down, up, repeat) {
   el.addEventListener('touchend', stop, opt);
   el.addEventListener('touchcancel', stop, opt);
 }
-$$('#keys [data-k], #skeys [data-k]').forEach(b => hold(b, () => {
+$$('#keys [data-k], #deck [data-k], #skeys [data-k]').forEach(b => hold(b, () => {
   if (b.dataset.k === 'back' && !mods.size && dropLast()) raw('k,,back');
   else send('k,' + takeMods() + ',' + b.dataset.k);
 }, null, b.hasAttribute('data-r')));
@@ -3210,7 +3823,7 @@ txc.addEventListener('keydown', e => {
   flushEnter();
   entT = setTimeout(flushEnter, 40);                // iOS son kelimeyi Enter'la duzeltirse o once gitsin
 });
-const kbBtns = [$('kb'), document.querySelector('#ltb [data-act=kb]'), $('skb')];
+const kbBtns = [$('kb'), document.querySelector('#ltb [data-act=kb]'), $('skb'), $('tbx')];
 let swapping = false;
 [txt, txc].forEach(el => {
   el.addEventListener('focus', () => {
@@ -3242,6 +3855,135 @@ kbBtns.forEach(b => {
   b.addEventListener('touchend', e => { e.preventDefault(); lastKbTouch = Date.now(); toggleKb(); }, opt);
   b.addEventListener('click', () => { if (Date.now() - lastKbTouch > 700) toggleKb(); });
 });
+
+/* ---------- oynatici ---------- */
+const pbar = $('pbar'), pvs = $('pvs'), part = $('part');
+let NP = null, npAt = 0, npHold = null, npDrag = null, npSt = null, artSrc = '';
+const hms = ms => {
+  const s = Math.max(0, Math.floor(ms / 1000)), h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60;
+  return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(s % 60).padStart(2, '0');
+};
+const setIc = (b, n) => { if (b.dataset.cur !== n) { b.dataset.cur = n; icon(b.querySelector('i'), n); } };
+function npPos() {
+  const b = npHold && now() < npHold.end ? npHold : { pos: NP.pos, at: npAt };   // yeni konum istendi: PC onaylayana kadar onu goster
+  return clamp(b.pos + (NP.st ? (now() - b.at) * NP.rate : 0), 0, NP.dur || Infinity);
+}
+function onMedia(js) {
+  let n; try { n = JSON.parse(js); } catch (e) { return; }
+  if (!n || !NP || n.t !== NP.t || n.id !== NP.id) { npHold = npSt = null; if (npDrag !== null) { npDrag = null; pbar.classList.remove('on'); } }
+  if (n && npSt && now() < npSt.end) n.st = npSt.st;      // duraklat/oynat PC'de islenirken dugme gidip gelmesin
+  NP = n; npAt = now(); drawMedia();
+}
+function fitArt() {   // resmi oranini bozmadan alana sigdir (kucuk kapaklari da buyut)
+  if (S.mode !== 'player' || part.hidden || !part.naturalWidth) return;
+  const b = $('pab'), r = part.naturalWidth / part.naturalHeight, W = b.clientWidth, H = b.clientHeight;
+  let w = Math.min(W, H * r), h = w / r;
+  if (w > W * .85) { w = W; h = Math.min(H, W / r); }      // neredeyse siginca kenarlari basliga hizala
+  part.style.width = Math.floor(w) + 'px'; part.style.height = Math.floor(h) + 'px';
+}
+function noArt(yes) { part.hidden = yes; $('pno').hidden = !yes; $('pbg').classList.toggle('on', !yes); }
+part.addEventListener('load', () => { noArt(false); $('pbg').style.backgroundImage = 'url("' + part.src + '")'; fitArt(); });
+part.addEventListener('error', () => noArt(true));
+if (window.ResizeObserver) new ResizeObserver(fitArt).observe($('pab'));
+function drawMedia() {
+  const n = NP;
+  $('player').classList.toggle('empty', !n);
+  $('pt').textContent = n ? n.t : t('Şu an bir şey çalmıyor');
+  $('pa').textContent = n ? [n.a, n.al !== n.t && n.al !== n.a ? n.al : '', n.app !== n.t ? n.app : ''].filter(Boolean).join(' · ')
+    : t(INFO.mw === 'pkg' ? "PC'de ek paket kurulu değil. PC Remote penceresindeki Oynatıcı satırına bak." : "PC'de bir video ya da müzik başlat, burada çıkar.");
+  $('pa').style.whiteSpace = n ? '' : 'normal';
+  const src = n && n.art ? '/art?k=' + encodeURIComponent(KEY) + '&v=' + n.art : '';
+  if (src !== artSrc) { artSrc = src; if (src) part.src = src; else { part.removeAttribute('src'); noArt(true); } }
+  const sk = !!(n && n.sk);
+  $('psk').hidden = $('pbk').hidden = $('pfw').hidden = !sk;
+  $('ppv').disabled = !!n && !n.pv; $('pnx').disabled = !!n && !n.nx;      // bos durumda medya tusu gider
+  setIc($('pp'), n && n.st ? 'pa' : 'pl');
+  const sh = $('psh'), rp = $('prp');
+  sh.hidden = !n || n.sh == null; sh.classList.toggle('ac', !!(n && n.sh));
+  rp.hidden = !n || n.rp == null; rp.classList.toggle('ac', !!(n && n.rp)); rp.dataset.n = n && n.rp === 1 ? '1' : '';
+  $('prt').hidden = !n || !n.rs; $('pks').classList.toggle('five', !$('prt').hidden); if (n && n.rs) $('prt').querySelector('b').textContent = String(+n.rate.toFixed(2)) + '×';
+  const box = $('psrc'), many = !!n && n.src && n.src.length > 1, sig = many ? JSON.stringify([n.id, n.src]) : '';
+  box.hidden = !many;
+  if (box.dataset.sig !== sig) {
+    box.dataset.sig = sig; box.textContent = '';
+    if (many) n.src.forEach(s => {
+      const b = document.createElement('button'); b.className = 'chip' + (s[0] === n.id ? ' sel' : '') + (s[2] ? ' run' : ''); b.textContent = s[1] || '?';
+      b.addEventListener('click', () => { haptic(); send('P,src,' + s[0]); }); box.appendChild(b);
+    });
+  }
+  tickMedia();
+}
+function tickMedia() {
+  if (!NP || !NP.sk || S.mode !== 'player' || document.hidden) return;
+  const drag = npDrag !== null, p = drag ? npDrag : npPos(), f = NP.dur ? p / NP.dur * 100 : 0;
+  pbar.querySelector('.fi').style.width = pbar.querySelector('.do').style.left = f + '%';
+  $('p0').textContent = hms(p); $('p1').textContent = S.total ? hms(NP.dur) : '−' + hms(NP.dur - p);
+  const e = new Date(Date.now() + (NP.dur - p) / (NP.rate || 1));
+  $('pend').textContent = t('Bitiş ') + String(e.getHours()).padStart(2, '0') + ':' + String(e.getMinutes()).padStart(2, '0');
+  if (drag) { const w = pbar.clientWidth; $('pbub').textContent = hms(p); $('pbub').style.left = clamp(f / 100 * w, 34, w - 34) + 'px'; }
+}
+setInterval(tickMedia, 250);
+$('p1').addEventListener('click', () => { S.total = !S.total; save(); tickMedia(); });
+function seek(ms) {
+  if (!NP || !NP.sk) return;
+  ms = Math.round(clamp(ms, 0, Math.max(0, NP.dur - 500)));
+  npHold = { pos: ms, at: now(), end: now() + 1800 };
+  send('P,seek,' + ms); tickMedia();
+}
+hold($('pp'), () => {
+  if (!NP) { send('k,,play'); return; }
+  send('P,play'); NP.pos = npPos(); npAt = now(); npHold = null; NP.st = NP.st ? 0 : 1; npSt = { st: NP.st, end: now() + 800 }; drawMedia();
+});
+hold($('ppv'), () => send(NP ? 'P,prev' : 'k,,prev')); hold($('pnx'), () => send(NP ? 'P,next' : 'k,,next'));
+hold($('pbk'), () => { if (NP) seek(npPos() - 10000); }); hold($('pfw'), () => { if (NP) seek(npPos() + 10000); });
+hold($('psh'), () => { if (!NP) return; NP.sh = NP.sh ? 0 : 1; send('P,shuffle,' + NP.sh); drawMedia(); });
+hold($('prp'), () => { if (!NP) return; NP.rp = { 0: 2, 2: 1, 1: 0 }[NP.rp]; send('P,repeat,' + NP.rp); drawMedia(); });   // kapali -> hepsi -> tek
+hold($('prt'), () => {
+  if (!NP) return;
+  const R_ = [1, 1.25, 1.5, 2, 0.75], i = R_.findIndex(x => Math.abs(x - NP.rate) < 0.01);
+  NP.pos = npPos(); npAt = now(); NP.rate = R_[(i + 1) % R_.length]; send('P,rate,' + NP.rate); drawMedia();
+});
+$$('[data-pk]').forEach(b => hold(b, () => send('k,,' + b.dataset.pk)));
+hold($('pout'), () => send('k,win+ctrl,v'));
+const frac = (el, x) => { const r = el.getBoundingClientRect(); return clamp((x - r.left) / r.width, 0, 1); };
+pbar.addEventListener('touchstart', e => { e.preventDefault(); if (!NP || !NP.sk) return; haptic(); pbar.classList.add('on'); npDrag = frac(pbar, e.touches[0].clientX) * NP.dur; tickMedia(); }, opt);
+pbar.addEventListener('touchmove', e => { e.preventDefault(); if (npDrag === null || !NP) return; npDrag = frac(pbar, e.touches[0].clientX) * NP.dur; tickMedia(); }, opt);
+pbar.addEventListener('touchend', e => { e.preventDefault(); pbar.classList.remove('on'); if (npDrag === null) return; const p = npDrag; npDrag = null; seek(p); }, opt);
+pbar.addEventListener('touchcancel', () => { pbar.classList.remove('on'); npDrag = null; tickMedia(); });
+
+/* ses: dokununca ziplamaz, parmagin kaydigi kadar degisir (ses birden patlamasin) */
+let VOL = null, volHold = 0, vDrag = null, vSent = 0, vT = 0;
+function onVol(js) {
+  let v; try { v = JSON.parse(js); } catch (e) { return; }
+  if (vDrag || now() < volHold) { if (v && VOL) VOL.d = v.d; return; }
+  VOL = v; drawVol();
+}
+function drawVol() {
+  $('pvl').classList.toggle('off', !VOL);
+  const v = VOL ? VOL.v : 0, off = !VOL || VOL.m || !v;
+  pvs.querySelector('.fi').style.width = pvs.querySelector('.do').style.left = v + '%';
+  pvs.style.opacity = VOL && VOL.m ? .45 : 1;
+  $('pvn').textContent = !VOL ? '–' : S.lang === 'en' ? v + '%' : '%' + v;
+  $('pvd').textContent = VOL ? VOL.d : '';
+  setIc($('pmu'), off ? 'mut' : v < 50 ? 'vdown' : 'vup');
+}
+function sendVol(force) {
+  clearTimeout(vT);
+  const d = 45 - (now() - vSent);
+  if (d > 0 && !force) { vT = setTimeout(sendVol, d); return; }
+  vSent = now(); volHold = now() + 700; raw('V,' + VOL.v);
+}
+pvs.addEventListener('touchstart', e => { e.preventDefault(); if (!VOL) return; vDrag = { x: e.touches[0].clientX, v: VOL.v }; pvs.classList.add('on'); haptic(); }, opt);
+pvs.addEventListener('touchmove', e => {
+  e.preventDefault(); if (!vDrag || !VOL) return;
+  const v = Math.round(clamp(vDrag.v + (e.touches[0].clientX - vDrag.x) / pvs.clientWidth * 100, 0, 100));
+  if (v === VOL.v) return;
+  if (VOL.m && v > VOL.v) { VOL.m = 0; raw('V,m0'); }
+  VOL.v = v; drawVol(); sendVol();
+}, opt);
+const vEnd = e => { e.preventDefault(); pvs.classList.remove('on'); if (vDrag && VOL && vDrag.v !== VOL.v) sendVol(true); vDrag = null; };
+pvs.addEventListener('touchend', vEnd, opt); pvs.addEventListener('touchcancel', vEnd, opt);
+hold($('pmu'), () => { if (!VOL) return; VOL.m = VOL.m ? 0 : 1; volHold = now() + 700; raw('V,m' + VOL.m); drawVol(); });
 
 /* ---------- alt sayfalar ---------- */
 const scrim = $('scrim');
@@ -3276,7 +4018,7 @@ let tbT = 0;
 function tbWake() { ltb.classList.remove('idle'); clearTimeout(tbT); tbT = setTimeout(tbIdle, 3000); }
 function tbIdle() { clearTimeout(tbT); ltb.classList.add('idle'); }
 ltb.addEventListener('touchstart', tbWake, { passive: true });
-function vsIcon() { icon(document.querySelector('#ltb [data-act=vs] i'), S.vstyle === 'direct' ? 'hand' : 'ptr'); }
+function vsIcon() { const d = S.vstyle === 'direct'; icon(document.querySelector('#ltb [data-act=vs] i'), d ? 'hand' : 'ptr'); $('vsl').textContent = t(d ? 'Dokunmatik' : 'İmleç'); }
 $$('#ltb [data-act]').forEach(b => {
   const a = b.dataset.act;
   if (a === 'kb') return;
@@ -3305,16 +4047,18 @@ const syncQ = segBind('sg-q', () => S.quality, v => {
   if (S.mode === 'screen') send('q,' + QUALITY[S.quality].join(','));
 });
 const syncVs = segBind('sg-vs', () => S.vstyle, v => { S.vstyle = v; save(); vsIcon(); });
-const syncLang = segBind('sg-lang', () => S.lang, v => { S.lang = v; save(); applyLang(); buildMonitors(); pill(); });
+const syncLang = segBind('sg-lang', () => S.lang, v => { S.lang = v; save(); applyLang(); buildMonitors(); pill(); drawMedia(); drawVol(); vsIcon(); });
 const sens = $('sens'), scr = $('scr');
+const rng = el => el.style.setProperty('--f', (el.value - el.min) / (el.max - el.min) * 100 + '%');
 function syncSettings() {
   syncQ(); syncVs(); syncLang(); vsIcon();
   sens.value = S.sens; scr.value = S.scroll;
+  rng(sens); rng(scr);
   $('v-sens').textContent = (+S.sens).toFixed(1); $('v-scr').textContent = (+S.scroll).toFixed(1);
-  $('nat').checked = S.natural; $('ine').checked = S.inertia; $('hap').checked = S.haptic;
+  $('nat').checked = S.natural; $('ine').checked = S.inertia; $('hap').checked = S.haptic; showAddr();
 }
-sens.addEventListener('input', () => { S.sens = +sens.value; $('v-sens').textContent = S.sens.toFixed(1); save(); });
-scr.addEventListener('input', () => { S.scroll = +scr.value; $('v-scr').textContent = S.scroll.toFixed(1); save(); });
+sens.addEventListener('input', () => { S.sens = +sens.value; rng(sens); $('v-sens').textContent = S.sens.toFixed(1); save(); });
+scr.addEventListener('input', () => { S.scroll = +scr.value; rng(scr); $('v-scr').textContent = S.scroll.toFixed(1); save(); });
 $('nat').addEventListener('change', e => { S.natural = e.target.checked; save(); });
 $('ine').addEventListener('change', e => { S.inertia = e.target.checked; save(); });
 $('hap').addEventListener('change', e => { S.haptic = e.target.checked; save(); });
@@ -3338,11 +4082,34 @@ if (vv) { vv.addEventListener('resize', fit); vv.addEventListener('scroll', fit)
 document.addEventListener('gesturestart', e => e.preventDefault());
 document.addEventListener('dblclick', e => e.preventDefault());
 
+/* ---------- kalici adres: IP yerine PCADI.local ----------
+   Telefon once adin gercekten bu PC'ye ulastigini dener; ulasmiyorsa (bazi modemler engeller) IP ile devam eder. */
+const isApp = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches || matchMedia('(display-mode: fullscreen)').matches;
+const isIp = /^\d+\.\d+\.\d+\.\d+$/.test(location.hostname) && !/^127\./.test(location.hostname);
+let addrDone = false;
+function showAddr() {
+  $('faddr').textContent = t('Adres: ') + location.hostname + (/\.local$/.test(location.hostname) ? t(' (kalıcı)') : isIp ? t(' (değişebilir)') : '');
+}
+async function checkAddr() {
+  if (addrDone || !isIp || !INFO.host || !INFO.id) return;
+  addrDone = true;
+  const base = 'http://' + INFO.host + (location.port ? ':' + location.port : ''), ac = new AbortController(), tm = setTimeout(() => ac.abort(), 5000);
+  try {
+    const r = await fetch(base + '/_id', { signal: ac.signal, cache: 'no-store' });
+    if ((await r.text()) !== INFO.id) return;
+  } catch (e) { return; } finally { clearTimeout(tm); }
+  if (!isApp) location.replace(base + '/?k=' + encodeURIComponent(KEY));
+  else if (!S.permHint) {
+    $('inst').querySelector('[data-rich]').dataset.rich = 'perm'; applyLang();
+    $('inst').hidden = false; $('instx').onclick = () => { $('inst').hidden = true; S.permHint = true; save(); };
+  }
+}
+
 /* ---------- ana ekran uygulamasi (adres cubugu olmadan) ---------- */
 {
   const ml = document.createElement('link'); ml.rel = 'manifest'; ml.href = '/manifest.webmanifest?k=' + encodeURIComponent(KEY);
   document.head.appendChild(ml);
-  const standalone = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches || matchMedia('(display-mode: fullscreen)').matches;
+  const standalone = isApp;
   const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   if (ios && !standalone && !S.noInst) {
     $('inst').hidden = false;
@@ -3352,8 +4119,8 @@ document.addEventListener('dblclick', e => e.preventDefault());
 
 /* ---------- basla ---------- */
 applyLang();
-syncSettings();
-$$('#modeseg button').forEach(b => b.classList.toggle('sel', b.dataset.m === S.mode));
+syncSettings(); drawMedia(); drawVol();
+tabs();
 layout(); if (vv) fit();
 pill();
 connect();

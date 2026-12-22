@@ -12,10 +12,13 @@ timeout /t 1 /nobreak >nul
 
 echo [2/3] Installing packages (first time takes a few minutes) / paketler kuruluyor...
 %PY% -m pip install --upgrade pyinstaller dxcam opencv-python pystray pillow || goto hata
+rem Oynatici sekmesi icin; kurulamazsa sadece calan bilgisi gelmez
+set MEDIA=--collect-all winrt
+%PY% -m pip install --upgrade winrt-runtime winrt-Windows.Media.Control winrt-Windows.Media winrt-Windows.Foundation winrt-Windows.Foundation.Collections winrt-Windows.Storage.Streams || set MEDIA=
 
 echo [3/3] Building PC Remote.exe / olusturuluyor...
 %PY% pc_remote.py --write-icon logo.ico || goto hata
-%PY% -m PyInstaller --noconfirm --clean --onefile --windowed --name "PC Remote" --icon logo.ico --collect-all dxcam --hidden-import pystray._win32 pc_remote.py || goto hata
+%PY% -m PyInstaller --noconfirm --clean --onefile --windowed --name "PC Remote" --icon logo.ico --collect-all dxcam %MEDIA% --hidden-import pystray._win32 pc_remote.py || goto hata
 
 del /f /q "PC Remote.exe" >nul 2>&1
 if exist "PC Remote.exe" (
